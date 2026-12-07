@@ -483,6 +483,7 @@ class Psi4Reader:
         nlines = self.reference_lines()
         if nlines < 0:
             return False
+        inMP2  = False
         for ii in range(nlines):
             line = self.logLines[ii].strip()
             if line.find("Geometry (in ") >= 0:
@@ -500,15 +501,17 @@ class Psi4Reader:
                 if len(forces) == len(logcoords):
                     for k in range(len(logcoords)):
                         logcoords[k]["forces"] = forces[k]
-            if line.find("SCS Total Energy") >= 0:
+            # The MP2 energy, not the spin-component scaled one that
+            # Psi4 prints next, such that it goes with the MP2 gradient
+            if line.find("Energies <") >= 0:
+                inMP2 = line.find("MP2 Energies") >= 0 and line.find("SCS") < 0
+            elif inMP2 and line.startswith("Total Energy") and line.find("=") > 0:
                 words = line.split()
-                if len(words) >= 6:
+                if len(words) >= 4:
                     try:
-                        self.mydict["energies"]["energy"] = float(words[4])
-
+                        self.mydict["energies"]["energy"] = float(words[3])
                     except ValueError:
-                        if not line.find("Delta") > 0:
-                            self.msgs.append("Cannot read energy from line '%s' in %s" % ( line.strip(), self.logFile ) )
+                        self.msgs.append("Cannot read energy from line '%s' in %s" % ( line.strip(), self.logFile ) )
             elif line.find("CCSD(T) total energy") >= 0:
                 words = line.split()
                 if len(words) >= 5:

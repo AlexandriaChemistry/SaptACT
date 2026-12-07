@@ -1477,8 +1477,8 @@ def test_reader_finite_differences():
     assert [ atom["elem"] for atom in atoms ] == [ "I", "H" ]
     # The reference geometry, converted from Bohr
     assert atoms[1]["coords"][2] == pytest.approx(2.675392275651*gj.Bohr, abs=1e-9)
-    # The energy of the reference calculation, not of the last displaced one
-    assert results["energies"]["energy"] == pytest.approx(-295.4737443934703, abs=1e-9)
+    # The MP2 energy of the reference calculation, as Psi4 prints it at the end
+    assert results["energies"]["energy"] == pytest.approx(-295.4856849574, abs=1e-9)
     lines = gj.read_log_lines(logfile)
     # A job that stopped before the finite differences were done
     stop = [ i for i, line in enumerate(lines) if line.find("FiniteDifference Results") >= 0 ][0]
