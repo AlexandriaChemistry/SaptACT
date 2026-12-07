@@ -521,13 +521,14 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
     root = os.path.join(os.path.abspath(topdir), lot)
     if not os.path.isdir(root):
         raise DBError("No such directory %s" % root)
+    source = { "file": None, "compounds": None }
     if monoq is None:
         try:
-            monoq = gj.get_monoq()
+            monoq = gj.get_monoq(source)
         except ImportError as err:
             raise DBError("Adding calculations needs the Python modules of ACT-utilities (%s)" % str(err))
     summary = { "added": 0, "updated": 0, "present": 0, "json": 0, "removed": 0,
-                "skipped": [], "notes": [], "remove_problems": [] }
+                "skipped": [], "notes": [], "remove_problems": [], "compounds": source }
     present = {}
     for calctype, system, index in con.execute("SELECT calctype, system, idx FROM calc WHERE method = ? AND basis = ?",
                                                ( method, basis )):
@@ -555,9 +556,20 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
                 missing   = [ cc for cc in compounds if not cc in monoq ]
                 indices   = real_subdirs(sysdir, links)
                 if len(missing) > 0:
-                    if len(indices) > 0:
+                    # A compound only matters for calculations with a log
+                    # file; directories without one are reported as such
+                    withlog = []
+                    for index in indices:
+                        inddir = os.path.join(sysdir, index)
+                        logfile, msg = gj.find_log(inddir, index)
+                        if ( logfile is None and msg.startswith("No log file") and
+                             not ( calctype, system, index ) in present ):
+                            summary["skipped"].append(( "no log file", inddir, [] ))
+                        else:
+                            withlog.append(index)
+                    if len(withlog) > 0:
                         summary["skipped"].append(( "compound not in %s" % gj.monoq_data, sysdir,
-                                                    [ "%d calculations, compound %s" % ( len(indices), ", ".join(missing) ) ] ))
+                                                    [ "%d calculations, compound %s" % ( len(withlog), ", ".join(missing) ) ] ))
                     continue
                 mymonoq = { cc: monoq[cc] for cc in compounds }
                 for index in indices:
@@ -1387,6 +1399,9 @@ def cmd_add(args):
                             update=args.update, remove_files=args.remove_files)
     finally:
         con.close()
+    source = summary["compounds"]
+    if source["file"] is not None:
+        print("Compounds from %s (%d compounds)" % ( source["file"], source["compounds"] ))
     print("Added %d calculations from %s" % ( summary["added"],
                                              os.path.join(os.path.abspath(args.dir), args.method + "-" + args.basis) ))
     if args.update:
@@ -1414,6 +1429,8 @@ def cmd_add(args):
                 print("  %6d  %s" % ( count[reason], reason ))
     if len(summary["skipped"]) + len(summary["notes"]) + len(summary["remove_problems"]) > 0:
         with open(args.log, "w") as outf:
+            if source["file"] is not None:
+                outf.write("Compounds from %s (%d compounds)\n" % ( source["file"], source["compounds"] ))
             for problem in summary["remove_problems"]:
                 outf.write("Not deleted %s\n" % problem)
             for reason, path, details in summary["skipped"]:
