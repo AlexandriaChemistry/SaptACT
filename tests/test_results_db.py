@@ -77,7 +77,10 @@ def add_all(path:str, tree:str, **kwargs)->dict:
         for method, basis in lots:
             summary = rdb.add_calcs(con, tree, method, basis, monoq=monoq, **kwargs)
             for key in summary:
-                if key in total:
+                if key == "compounds":
+                    # Where the compounds came from, not a count
+                    total[key] = summary[key]
+                elif key in total:
                     total[key] += summary[key]
                 else:
                     total[key] = summary[key]
@@ -282,6 +285,10 @@ def test_add_skips_what_is_not_correct(tree, db):
     # A compound that is not known, and a type of calculation without reader
     shutil.copytree(os.path.join(tree, sapt), os.path.join(tree, "sapt2+-aug-cc-pvdz", "dimer-scans", "methanol#nonsense"))
     shutil.copytree(os.path.join(tree, "MP2-aug-cc-pvtz", "monomer-sp"), os.path.join(tree, "MP2-aug-cc-pvtz", "monomer-scans"))
+    # What is left of a compound that was renamed: no log files
+    gone = os.path.join(tree, "sapt2+-aug-cc-pvdz", "dimer-scans", "gone#water", "0201")
+    os.makedirs(gone)
+    shutil.copyfile(os.path.join(data, sapt, "0201", "results.json"), os.path.join(gone, "results.json.bak"))
 
     before  = snapshot(tree)
     summary = add_all(db, tree)
@@ -290,11 +297,16 @@ def test_add_skips_what_is_not_correct(tree, db):
     reasons = {}
     for reason, path, details in summary["skipped"]:
         reasons[os.path.relpath(path, tree)] = reason
+        if "nonsense" in path and reason.startswith("compound"):
+            # Only those with a log file count
+            assert details == [ "3 calculations, compound nonsense" ]
     assert reasons == { os.path.join(sapt, "0201"): "log file not correct or not complete",
                         os.path.join(sapt, "0202"): "log file cannot be read",
                         os.path.join(sapt, "0203"): "both a .log and a .log.gz file",
                         os.path.join(sapt, "0204"): "no log file",
                         os.path.join("sapt2+-aug-cc-pvdz", "dimer-scans", "methanol#nonsense"): "compound not in alexandria.json",
+                        os.path.join("sapt2+-aug-cc-pvdz", "dimer-scans", "methanol#nonsense", "0204"): "no log file",
+                        os.path.join("sapt2+-aug-cc-pvdz", "dimer-scans", "gone#water", "0201"): "no log file",
                         os.path.join("MP2-aug-cc-pvtz", "monomer-scans", "water", "0401"): "log file not correct or not complete" }
     con = rdb.open_db(db)
     assert rdb.select_calcs(con, { "system": [ "methanol#*" ] }) == []
@@ -659,6 +671,8 @@ def test_command_line_add(tree, tmp_path):
     run = run_script([ "add", "mine", "-dir", tree, "-method", "sapt2+", "-basis", "aug-cc-pvdz" ], cwd)
     assert run.returncode == 0, run.stderr
     assert "Added 3 calculations" in run.stdout
+    # Which alexandria.json was used
+    assert "Compounds from " in run.stdout and "alexandria.json (" in run.stdout
     assert snapshot(tree) == before
     assert not os.path.exists(os.path.join(cwd, "results_db.log"))
     # From the directory with the calculations, with results.json

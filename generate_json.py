@@ -101,14 +101,20 @@ def lineToAtom(line:str, nwords:int, xUnitFactor:float)->dict:
             return {}
     return myatom
 
-def get_monoq()->dict:
+def get_monoq(source:dict=None)->dict:
     '''Charge, multiplicity and number of atoms for all the names of
-    the compounds in the alexandria.json file of ACT-utilities.'''
+    the compounds in the alexandria.json file of ACT-utilities. If source
+    is given, the path of that file and the number of compounds in it are
+    stored there under "file" and "compounds".'''
     # From ACT-utilities. Imported here since reading a log file for
     # which these properties are known already does not need it.
-    from mol_csv_api import Molecules
-    act_mols = Molecules()
+    import mol_csv_api
+    act_mols = mol_csv_api.Molecules()
     act_mols.read_default()
+    if source is not None:
+        # The file read_default reads, which depends on ACTDATA
+        source["file"]      = os.path.abspath(os.path.join(mol_csv_api.ACTDATA, monoq_data))
+        source["compounds"] = len(act_mols.mols)
     monoq    = {}
     for name, molid in act_mols.name_dict.items():
         mymol = act_mols.mols[int(molid)]
