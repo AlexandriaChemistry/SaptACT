@@ -937,3 +937,120 @@ def test_command_line_remove(tree, db, tmp_path):
     assert len(rdb.select_calcs(con, {})) == ncalc - 4
     assert rdb.verify_db(con) == []
     con.close()
+
+# ----------------------------------------------------------------------
+# Molprop files
+# ----------------------------------------------------------------------
+
+compounds = os.path.join(here, "compounds")
+
+def run_write_molprop(args:list, cwd:str):
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return subprocess.run([ sys.executable, os.path.join(top, "write_molprop.py") ] + args,
+                          cwd=cwd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+
+def need_molprop_modules():
+    # What write_molprop.py uses, from ACT-utilities and RDKit
+    for module in [ "mol_csv_api", "molprops", "rdkit" ]:
+        pytest.importorskip(module)
+
+def test_molprop_same_as_write_molprop(tree, db, tmp_path):
+    need_molprop_modules()
+    # The directories with results.json files, for write_molprop.py
+    full = str(tmp_path / "full")
+    shutil.copytree(data, full)
+    work = str(tmp_path / "work")
+    os.makedirs(work)
+    add_all(db, tree)
+    before = read_bytes(db)
+    # There is a reference structure for water only, the bonds of
+    # methanol are determined from the coordinates.
+    for method, basis, extra, expect in [
+            ( "HF", "aug-cc-pvtz", [], [ "water", "<potential" ] ),
+            ( "HF", "aug-cc-pvtz", [ "-se" ], [ "water" ] ),
+            ( "MP2", "aug-cc-pvtz", [], [ "water", "<bond" ] ),
+            ( "sapt2+", "aug-cc-pvdz", [], [ "methanol#water", "InteractionEnergy", "<bond" ] ),
+            ( "sapt2+", "aug-cc-pvdz", [ "-deltaHF" ], [ "methanol#water" ] ),
+            ( "sapt2+(ccd)dmp2", "aug-cc-pvtz", [ "-dEmax", "0.05" ], [ "helium#neon" ] ) ]:
+        tag  = method + "".join(extra)
+        mine = os.path.join(work, "db-" + tag + ".xml")
+        ref  = os.path.join(work, "dir-" + tag + ".xml")
+        args = [ "-method", method, "-basis", basis, "-compounds", compounds ] + extra
+        run  = run_write_molprop(args + [ "-o", ref, "-g", os.path.join(work, "dir.log") ], full)
+        assert run.returncode == 0, run.stderr
+        run  = run_script([ "molprop", db ] + args + [ "-o", mine, "-g", os.path.join(work, "db.log") ], work)
+        assert run.returncode == 0, run.stderr
+        assert "Wrote" in run.stdout
+        content = read_bytes(mine)
+        assert content == read_bytes(ref), tag
+        for text in expect:
+            assert text.encode() in content, ( tag, text )
+        if "-se" in extra:
+            assert b"<potential" not in content
+    # Nothing but the output and the log files was written
+    assert read_bytes(db) == before
+    assert [ f for f in os.listdir(work) if f.startswith("molprop-") ] == []
+    assert not os.path.exists(os.path.join(work, "temptemp.xml"))
+
+def test_molprop_selection(tree, db, tmp_path, monkeypatch):
+    need_molprop_modules()
+    add_all(db, tree)
+    work = str(tmp_path / "work")
+    os.makedirs(work)
+    # The alexandria program writes its log file here
+    monkeypatch.chdir(work)
+    output = os.path.join(work, "out.xml")
+    logfn  = os.path.join(work, "out.log")
+    opts   = { "compounds": compounds }
+    con    = rdb.open_db(db)
+    try:
+        # All levels of theory in one file
+        summary = rdb.write_molprop_file(con, "test", {}, output, logfn, opts)
+        assert summary["calcs"] == ncalc
+        content = read_bytes(output)
+        for text in [ b"methanol#water", b"sapt2+", b"MP2", b"HF", b"<potential" ]:
+            assert text in content
+        # One system
+        summary = rdb.write_molprop_file(con, "test", { "system": [ "water" ] }, output, logfn, opts)
+        assert summary["calcs"] == 3
+        content = read_bytes(output)
+        assert b"methanol" not in content and b"water" in content
+        with open(logfn, "r") as inf:
+            assert "No reference structure" not in inf.read()
+        # Particular calculations of a dimer
+        dimsel = os.path.join(work, "dimsel.dat")
+        with open(dimsel, "w") as outf:
+            outf.write("methanol#water 0202\n")
+        for sel, nexp in [ ( None, 3 ), ( dimsel, 1 ) ]:
+            myopts = dict(opts)
+            myopts["dimerselection"] = sel
+            rdb.write_molprop_file(con, "test", { "method": [ "sapt2+" ] }, output, logfn, myopts)
+            assert read_bytes(output).count(b"<experiment") == nexp
+        # Nothing selected
+        with pytest.raises(rdb.DBError):
+            rdb.write_molprop_file(con, "test", { "system": [ "nonsense" ] }, output, logfn, opts)
+    finally:
+        con.close()
+    assert [ f for f in os.listdir(work) if f.startswith("molprop-") ] == []
+
+def test_molprop_incomplete_dipole(tree, db, tmp_path, monkeypatch):
+    need_molprop_modules()
+    # The reader leaves a component of the dipole out in rare cases
+    full   = str(tmp_path / "full")
+    reldir = os.path.join("MP2-aug-cc-pvtz", "monomer-sp", "water", "0401")
+    shutil.copytree(data, full)
+    path   = os.path.join(full, reldir, "results.json")
+    with open(path, "r") as inf:
+        results = json.load(inf)
+    results["Dipole"] = { "X": 0.0, "Z": 1.9, "unit": "Debye" }
+    with open(path, "w") as outf:
+        json.dump(results, outf)
+    work = str(tmp_path / "work")
+    os.makedirs(work)
+    run = run_write_molprop([ "-method", "MP2", "-basis", "aug-cc-pvtz", "-compounds", compounds,
+                              "-o", os.path.join(work, "out.xml"), "-g", os.path.join(work, "out.log") ], full)
+    assert run.returncode == 0, run.stderr
+    with open(os.path.join(work, "out.log"), "r") as inf:
+        assert "Incomplete dipole" in inf.read()
+    assert b"water" in read_bytes(os.path.join(work, "out.xml"))

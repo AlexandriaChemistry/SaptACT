@@ -11,7 +11,7 @@ can be queried without unpacking anything.
 The script never changes directory, and does not follow symbolic links
 below the directories it is given.'''
 
-import argparse, csv, fnmatch, gzip, hashlib, json, os, pathlib, sqlite3, sys, time, zlib
+import argparse, csv, fnmatch, gzip, hashlib, json, os, pathlib, sqlite3, sys, tempfile, time, zlib
 from multiprocessing import Pool, cpu_count
 # The reader of Psi4 log files
 import generate_json as gj
@@ -744,6 +744,112 @@ def remove_calcs(con, ids:list)->int:
     return nremoved
 
 # ----------------------------------------------------------------------
+# Molprop files
+# ----------------------------------------------------------------------
+
+class DBSource:
+    '''Selected calculations at one level of theory in a database, in
+    the form that add_monomers and add_dimers of write_molprop.py take
+    them. It is the counterpart of DirectorySource there.'''
+    def __init__(self, con, dicts:Dictionaries, name:str, method:str, basis:str, rows:list):
+        '''rows are calculations as select_calcs gives them, name is
+        used in messages.'''
+        self.con    = con
+        self.dicts  = dicts
+        self.name   = name
+        self.method = method
+        self.basis  = basis
+        self.calcs  = {}
+        for row in rows:
+            calc_id, mymethod, mybasis, calctype, system, index = row[:6]
+            if mymethod == method and mybasis == basis:
+                self.calcs.setdefault(calctype, {}).setdefault(system, {})[index] = calc_id
+
+    def exists(self)->bool:
+        return True
+
+    def has_type(self, calctype:str)->bool:
+        return calctype in self.calcs
+
+    def systems(self, calctype:str)->list:
+        return sorted(self.calcs.get(calctype, {}).keys())
+
+    def indices(self, calctype:str, system:str)->list:
+        return sorted(self.calcs.get(calctype, {}).get(system, {}).keys())
+
+    def where(self, calctype:str, system:str, index:str)->str:
+        return "%s: %s-%s/%s/%s/%s" % ( self.name, self.method, self.basis, calctype, system, index )
+
+    def results(self, calctype:str, system:str, index:str):
+        name, content = read_file(self.con, self.dicts, self.calcs[calctype][system][index], "results")
+        if content is None:
+            return None
+        return json.loads(content.decode("utf-8"))
+
+    def interaction_energies(self, calctype:str, system:str)->list:
+        # Of all calculations of the complex in the database, like
+        # write_molprop.py takes all of those in the directory
+        return [ row[0] for row in self.con.execute(
+            "SELECT value FROM energy JOIN term ON term.id = term_id JOIN calc ON calc.id = calc_id " +
+            "WHERE term.name = 'InteractionEnergy' AND method = ? AND basis = ? AND calctype = ? AND system = ?",
+            ( self.method, self.basis, calctype, system )) ]
+
+    def potential(self, calctype:str, system:str, index:str)->list:
+        from write_molprop import esp_points
+        calc_id = self.calcs[calctype][system][index]
+        name, grid = read_file(self.con, self.dicts, calc_id, "grid")
+        name, esp  = read_file(self.con, self.dicts, calc_id, "esp")
+        if grid is None or esp is None:
+            return []
+        return esp_points(grid.decode("utf-8").splitlines(), esp.decode("utf-8").splitlines(), system)
+
+def write_molprop_file(con, name:str, sel:dict, output:str, logfn:str, options:dict)->dict:
+    '''Write a molprop file for the selected calculations with the
+    code of write_molprop.py. The options are those of that script:
+    compounds, deltaEmax, rmax, rmin, deltaHF, skipESP, reference,
+    dimerselection and verbose. Returns the number of calculations and
+    whether the file was processed by alexandria edit_mp.'''
+    try:
+        import write_molprop as wm
+        import molprops
+        from mol_csv_api import Molecules
+    except ImportError as err:
+        raise DBError("Writing molprop files needs the Python modules of ACT-utilities and RDKit (%s)" % str(err))
+    rows = select_calcs(con, sel)
+    if len(rows) == 0:
+        raise DBError("No calculations match the selection")
+    dicts   = Dictionaries(con, Zstd())
+    sources = []
+    for row in rows:
+        lot = ( row[1], row[2] )
+        if not lot in [ ( m, b ) for m, b, source in sources ]:
+            sources.append(( lot[0], lot[1], DBSource(con, dicts, name, lot[0], lot[1], rows) ))
+    args = argparse.Namespace(method=None, basis=None, selection=None, json=False, forceMax=1,
+                              dimerselection=options.get("dimerselection"),
+                              compounds=os.path.abspath(options.get("compounds", "COMPOUNDS")),
+                              deltaEmax=options.get("deltaEmax", 0.02),
+                              rmax=options.get("rmax", 6), rmin=options.get("rmin", 1.5),
+                              deltaHF=options.get("deltaHF", False),
+                              skipESP=options.get("skipESP", False),
+                              reference=options.get("reference", "Spoel2026a"))
+    if options.get("verbose", False):
+        wm.write_xml_debug = True
+        molprops.set_molprops_debug(True)
+    act_mols = Molecules()
+    act_mols.read_default()
+    output = os.path.abspath(output)
+    # The temporary file is next to the output and is ours to remove
+    fd, tempxml = tempfile.mkstemp(suffix=".xml", prefix="molprop-", dir=os.path.dirname(output))
+    os.close(fd)
+    try:
+        with open(logfn, "w") as logf:
+            edited = wm.write_molprops(args, act_mols, sources, tempxml, output, logf)
+    finally:
+        if os.path.exists(tempxml):
+            os.remove(tempxml)
+    return { "calcs": len(rows), "edit_mp": edited }
+
+# ----------------------------------------------------------------------
 # Getting files out and checking
 # ----------------------------------------------------------------------
 
@@ -1003,6 +1109,19 @@ def cmd_remove(args):
     finally:
         con.close()
 
+def cmd_molprop(args):
+    con = open_db(args.database)
+    try:
+        summary = write_molprop_file(con, args.database, get_selection(args), args.output, args.logfn,
+                                     { "compounds": args.compounds, "deltaEmax": args.deltaEmax,
+                                       "rmax": args.rmax, "rmin": args.rmin, "deltaHF": args.deltaHF,
+                                       "skipESP": args.skipESP, "reference": args.reference,
+                                       "dimerselection": args.dimerselection, "verbose": args.verbose })
+    finally:
+        con.close()
+    print("Wrote %s from %d calculations in %s" % ( args.output, summary["calcs"], args.database ))
+    print("Please check %s for more information" % args.logfn)
+
 def cmd_info(args):
     con  = open_db(args.database)
     path = args.database if os.path.isfile(args.database) else db_path(args.database)
@@ -1118,6 +1237,30 @@ def parse_args():
     p.add_argument("-yes", "--yes", help="Do not ask for confirmation", action="store_true")
     p.add_argument("-compact", "--compact", help="Rewrite the database file afterwards to make it smaller. Without this the space is reused by calculations that are added later.", action="store_true")
     p.set_defaults(func=cmd_remove)
+
+    p = sub.add_parser("molprop", help="Write a molprop file for ACT",
+                       description="Write an ACT molprop file for the selected calculations, like write_molprop.py does for directories with %s files, and with the same options. Several levels of theory may be selected at once." % results_json)
+    p.add_argument("database", metavar="DATABASE", help="The database")
+    add_selection_args(p)
+    defname = "molprop.xml"
+    p.add_argument("-o", "--output", help="Name of the output molprop file, default "+defname, type=str, default=defname)
+    deltaEmax = 0.02
+    p.add_argument("-dEmax", "--deltaEmax", help="Highest energy above the minimum to include. For SAPT calcs the Exchange energy will be used. If one or both of the compounds in a dimer is charged, the value provided here will be multiplied by (1+sum q) to allow for higher energies. Default "+str(deltaEmax)+" Hartree", type=float, default=deltaEmax)
+    rmax = 6
+    p.add_argument("-rmax", "--rmax", help="Largest distance in Angstrom between the compounds in a dimer to include. Default "+str(rmax), type=float, default=rmax)
+    rmin = 1.5
+    p.add_argument("-rmin", "--rmin", help="Shortest distance in Angstrom between the compounds in a dimer to include. Default "+str(rmin), type=float, default=rmin)
+    p.add_argument("-dimsel", "--dimerselection", help="Extract dimer interactions based on particular calculations of compounds in a file, according to 'dimer 0xxx'. Please provide file name with this flag", type=str, default=None)
+    compounds = "COMPOUNDS"
+    p.add_argument("-compounds", "--compounds", help="Directory with reference structures, name.sdf for each compound, from which the bonds are taken. For compounds without a file there the bonds are determined from the coordinates of the calculations. Default "+compounds, type=str, default=compounds)
+    p.add_argument("-deltaHF", "--deltaHF", help="Move the HF and MP2 correction from Induction to a specific InductionCorrrection", action="store_true")
+    p.add_argument("-se", "--skipESP", help="Do not write ESP data to make smaller files", action="store_true")
+    ref = "Spoel2026a"
+    p.add_argument("-ref", "--reference", help="Reference to insert in molprop file, default  "+ref, type=str, default=ref)
+    logfn = "write_molprop.log"
+    p.add_argument("-g", "--logfn", help="Debugging output file, default "+logfn, type=str, default=logfn)
+    p.add_argument("-v", "--verbose", help="Write debugging output", action="store_true")
+    p.set_defaults(func=cmd_molprop)
 
     p = sub.add_parser("info", help="Summary of the content of a database")
     p.add_argument("database", metavar="DATABASE", help="The database")
