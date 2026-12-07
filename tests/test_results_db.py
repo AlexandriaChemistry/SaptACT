@@ -1054,3 +1054,400 @@ def test_molprop_incomplete_dipole(tree, db, tmp_path, monkeypatch):
     with open(os.path.join(work, "out.log"), "r") as inf:
         assert "Incomplete dipole" in inf.read()
     assert b"water" in read_bytes(os.path.join(work, "out.xml"))
+
+# ----------------------------------------------------------------------
+# A data set in several databases
+# ----------------------------------------------------------------------
+
+mark = b"\n# A second version of this calculation\n"
+
+def add_lot(path:str, tree:str, method:str, basis:str)->dict:
+    con = rdb.open_db(path, readonly=False)
+    try:
+        return rdb.add_calcs(con, tree, method, basis, monoq=monoq)
+    finally:
+        con.close()
+
+def remove_indices(path:str, indices:list):
+    con = rdb.open_db(path, readonly=False)
+    try:
+        rdb.remove_calcs(con, [ row[0] for row in rdb.select_calcs(con, { "index": indices }) ])
+    finally:
+        con.close()
+
+def withdraw(path:str, keys:list, reason:str="")->int:
+    con = rdb.open_db(path, readonly=False)
+    try:
+        return rdb.withdraw_calcs(con, keys, reason)
+    finally:
+        con.close()
+
+def set_keys(names:list, sel:dict={})->list:
+    data = rdb.DataSet(names)
+    try:
+        return [ row[1:6] for row in rdb.select_calcs(data.con, sel) ]
+    finally:
+        data.close()
+
+def extracted_log(names:list, outdir:str)->bytes:
+    '''The log file of the second SAPT calculation in a data set.'''
+    data = rdb.DataSet(names)
+    try:
+        rdb.extract_calcs(data, { "index": [ "0202" ] }, outdir)
+    finally:
+        data.close()
+    return gzip.decompress(read_bytes(os.path.join(outdir, sapt, "0202", "0202.log.gz")))
+
+key3 = ( "sapt2+", "aug-cc-pvdz", "dimer-scans", "methanol#water", "0203" )
+
+@pytest.fixture
+def two(tree, tmp_path):
+    '''Two databases: the first with the HF and the three SAPT2+
+    calculations, the second with the MP2 calculations and another
+    version of the second SAPT2+ calculation. Returns their paths and the
+    content of the two versions of that log file.'''
+    first  = rdb.create_db(str(tmp_path / "first"), "The first")
+    second = rdb.create_db(str(tmp_path / "second"), "The second")
+    assert add_lot(first, tree, "HF", "aug-cc-pvtz")["added"] == 1
+    assert add_lot(first, tree, "sapt2+", "aug-cc-pvdz")["added"] == 3
+    logfile = os.path.join(tree, sapt, "0202", "0202.log.gz")
+    old     = gzip.decompress(read_bytes(logfile))
+    rewrite_log(logfile, lambda content: content + mark)
+    assert add_lot(second, tree, "MP2", "aug-cc-pvtz")["added"] == 2
+    assert add_lot(second, tree, "sapt2+", "aug-cc-pvdz")["added"] == 3
+    remove_indices(second, [ "0201", "0203" ])
+    return first, second, old, old + mark
+
+def test_several_databases_are_one_data_set(two, tmp_path):
+    first, second, old, new = two
+    before = read_bytes(first), read_bytes(second)
+    # Each calculation is there once
+    keys = set_keys([ first, second ])
+    assert len(keys) == 6 and len(set(keys)) == 6
+    assert keys == set_keys([ second, first ])
+    assert set_keys([ first, second ], { "method": [ "MP2" ] }) == \
+        [ ( "MP2", "aug-cc-pvtz", "monomer-opt", "water", "0000" ),
+          ( "MP2", "aug-cc-pvtz", "monomer-sp", "water", "0401" ) ]
+    # The one that is in both comes from the later database
+    assert extracted_log([ first ], str(tmp_path / "o1")) == old
+    assert extracted_log([ second ], str(tmp_path / "o2")) == new
+    assert extracted_log([ first, second ], str(tmp_path / "o3")) == new
+    assert extracted_log([ second, first ], str(tmp_path / "o4")) == old
+    # Where each calculation is, and how many gave way
+    data = rdb.DataSet([ first, second ], energies=True, files=True)
+    try:
+        assert not data.single()
+        assert data.con.execute("SELECT db, count(*) FROM calc GROUP BY db ORDER BY db").fetchall() == \
+            [ ( "first.db", 3 ), ( "second.db", 3 ) ]
+        assert [ ( m["calcs"], m["replaced"], m["withdrew"] ) for m in data.members ] == [ ( 4, 0, 0 ), ( 3, 1, 0 ) ]
+        # Energies of the whole set, the same as in the databases
+        terms, rows = rdb.energy_table(data.con, { "type": [ "dimer-scans" ] }, [ "InteractionEnergy" ])
+        assert terms == [ "InteractionEnergy" ] and [ row[4] for row in rows ] == [ "0201", "0202", "0203" ]
+        for row in rows:
+            assert row[5][0] == reference(os.path.join(sapt, row[4]))["energies"]["InteractionEnergy"]
+        assert data.con.execute("SELECT count(*) FROM energy WHERE calc_id NOT IN (SELECT id FROM calc)").fetchone()[0] == 0
+        # Queries see the set, without the content of the files
+        header, rows = rdb.run_query(data.con, "SELECT kind, count(*) FROM file GROUP BY kind ORDER BY kind")
+        assert rows == [ ( "esp", 1 ), ( "grid", 1 ), ( "input", 6 ), ( "log", 6 ), ( "results", 6 ) ]
+        with pytest.raises(rdb.DBError):
+            rdb.run_query(data.con, "DELETE FROM calc")
+        with pytest.raises(rdb.DBError):
+            rdb.run_query(data.con, "ATTACH DATABASE 'other.db' AS other")
+        # All files of all calculations
+        outdir = str(tmp_path / "all")
+        summary = rdb.extract_calcs(data, {}, outdir, esp=True)
+        assert summary["calcs"] == 6 and summary["files"] == 20
+    finally:
+        data.close()
+    # One database is read as before
+    data = rdb.DataSet([ first ])
+    assert data.single() and len(rdb.select_calcs(data.con, {})) == 4
+    data.close()
+    # The same database twice makes no sense
+    with pytest.raises(rdb.DBError):
+        rdb.DataSet([ first, second, first ])
+    with pytest.raises(rdb.DBError):
+        rdb.DataSet([ first, str(tmp_path / "nothing.db") ])
+    # Reading changes nothing
+    assert ( read_bytes(first), read_bytes(second) ) == before
+
+def test_withdrawn_calculations(two, tmp_path):
+    first, second, old, new = two
+    before = read_bytes(first)
+    assert withdraw(second, [ key3 ], "wrong geometry") == 1
+    assert withdraw(second, [ key3 ], "again") == 0
+    con = rdb.open_db(second)
+    assert rdb.withdrawn_calcs(con)[0][:6] == key3 + ( "wrong geometry", )
+    assert rdb.withdrawn_calcs(con, { "index": [ "0201" ] }) == []
+    assert rdb.db_info(con, second)["nwithdrawn"] == 1
+    assert rdb.verify_db(con) == []
+    con.close()
+    # The earlier database is not changed, but its calculation is left
+    # out when the later one is read after it
+    assert read_bytes(first) == before
+    assert key3 in set_keys([ first ])
+    assert not key3 in set_keys([ first, second ])
+    assert len(set_keys([ first, second ])) == 5
+    # It only holds for the databases that come before
+    assert key3 in set_keys([ second, first ])
+    data = rdb.DataSet([ first, second ])
+    assert [ ( m["calcs"], m["replaced"], m["withdrew"] ) for m in data.members ] == [ ( 4, 0, 0 ), ( 3, 1, 1 ) ]
+    data.close()
+    # Taking it off the list
+    con = rdb.open_db(second, readonly=False)
+    assert rdb.restore_calcs(con, [ key3 ]) == 1
+    assert rdb.restore_calcs(con, [ key3 ]) == 0
+    con.close()
+    assert key3 in set_keys([ first, second ])
+
+def test_database_without_list_of_withdrawn(two):
+    # As made by the first version of this script
+    first, second, old, new = two
+    for path in [ first, second ]:
+        con = sqlite3.connect(path)
+        con.execute("DROP TABLE withdrawn")
+        con.commit()
+        con.close()
+    con = rdb.open_db(first)
+    assert rdb.withdrawn_calcs(con) == [] and rdb.db_info(con, first)["nwithdrawn"] == 0
+    con.close()
+    assert len(set_keys([ first, second ])) == 6
+    assert withdraw(second, [ key3 ]) == 1
+    assert len(set_keys([ first, second ])) == 5
+
+def test_merge(two, tree, tmp_path):
+    first, second, old, new = two
+    withdraw(second, [ key3 ], "wrong geometry")
+    before = read_bytes(first), read_bytes(second)
+    summary = rdb.merge_dbs(str(tmp_path / "merged"), [ first, second ], "Both")
+    merged  = summary["path"]
+    assert merged == str(tmp_path / "merged.db") and summary["calcs"] == 5
+    assert [ ( m["calcs"], m["replaced"], m["withdrew"] ) for m in summary["members"] ] == [ ( 4, 0, 0 ), ( 3, 1, 1 ) ]
+    assert ( read_bytes(first), read_bytes(second) ) == before
+    # The new database is a complete one, with what the set has
+    con = rdb.open_db(merged)
+    assert rdb.verify_db(con) == []
+    assert rdb.get_meta(con)["description"] == "Both"
+    assert [ row[1:6] for row in rdb.select_calcs(con, {}) ] == set_keys([ first, second ])
+    assert [ row[:6] for row in rdb.withdrawn_calcs(con) ] == [ key3 + ( "wrong geometry", ) ]
+    for sel in [ {}, { "type": [ "dimer-scans" ] } ]:
+        data = rdb.DataSet([ first, second ], energies=True)
+        assert rdb.energy_table(con, sel) == rdb.energy_table(data.con, sel)
+        data.close()
+    con.close()
+    assert extracted_log([ merged ], str(tmp_path / "out")) == new
+    # And with the same files
+    for names, outdir in [ ( [ merged ], "out1" ), ( [ first, second ], "out2" ) ]:
+        data = rdb.DataSet(names)
+        summary = rdb.extract_calcs(data, {}, str(tmp_path / outdir), esp=True)
+        assert summary["calcs"] == 5 and summary["files"] == 17
+        data.close()
+    assert snapshot(str(tmp_path / "out1")) == snapshot(str(tmp_path / "out2"))
+    # In the other order the other version stays and nothing is withdrawn
+    other = rdb.merge_dbs(str(tmp_path / "other"), [ second, first ])
+    assert other["calcs"] == 6
+    assert extracted_log([ other["path"] ], str(tmp_path / "out3")) == old
+    # Calculations can be added to the new database
+    copy_calc(tree, os.path.join(sapt, "0201"), "0300")
+    assert add_lot(merged, tree, "sapt2+", "aug-cc-pvdz")["added"] == 2
+    # An existing file is not overwritten
+    with pytest.raises(rdb.DBError):
+        rdb.merge_dbs(str(tmp_path / "merged"), [ first ])
+    # Nothing is left behind when a source is not a database
+    notdb = str(tmp_path / "notes.db")
+    with open(notdb, "w") as outf:
+        outf.write("Not a database\n")
+    with pytest.raises(rdb.DBError):
+        rdb.merge_dbs(str(tmp_path / "failed"), [ first, notdb ])
+    assert not os.path.exists(str(tmp_path / "failed.db"))
+
+def test_merge_is_all_or_nothing(two, tmp_path, monkeypatch):
+    first, second, old, new = two
+    real = rdb.copy_database
+    def failing(con, path, *args, **kwargs):
+        if path == second:
+            raise RuntimeError("interrupted")
+        return real(con, path, *args, **kwargs)
+    monkeypatch.setattr(rdb, "copy_database", failing)
+    with pytest.raises(RuntimeError):
+        rdb.merge_dbs(str(tmp_path / "merged"), [ first, second ])
+    assert [ f for f in os.listdir(str(tmp_path)) if f.startswith("merged") ] == []
+
+def test_merge_with_dictionaries(tree, tmp_path):
+    # Two databases with dictionaries of their own
+    paths = []
+    for name, index in [ ( "one", "0201" ), ( "two", "0202" ) ]:
+        mytree = str(tmp_path / ( "calcs-" + name ))
+        shutil.copytree(os.path.join(tree, "sapt2+-aug-cc-pvdz"), os.path.join(mytree, "sapt2+-aug-cc-pvdz"))
+        for i in range(25):
+            copy_calc(mytree, os.path.join(sapt, index), "%s%02d" % ( index[:2], 40 + 30*len(paths) + i ))
+        path = rdb.create_db(str(tmp_path / name))
+        assert add_lot(path, mytree, "sapt2+", "aug-cc-pvdz")["added"] == 28
+        paths.append(path)
+    con = rdb.open_db(paths[0])
+    assert con.execute("SELECT count(*) FROM dict").fetchone()[0] == 3
+    con.close()
+    merged = rdb.merge_dbs(str(tmp_path / "merged"), paths)["path"]
+    con = rdb.open_db(merged)
+    assert con.execute("SELECT count(*) FROM calc").fetchone()[0] == 53
+    assert con.execute("SELECT count(*) FROM dict").fetchone()[0] == 6
+    assert con.execute("SELECT count(DISTINCT dict_id) FROM file").fetchone()[0] == 6
+    assert rdb.verify_db(con) == []
+    con.close()
+    # The files are the same as from the two databases
+    for names, outdir in [ ( [ merged ], "out1" ), ( paths, "out2" ) ]:
+        data = rdb.DataSet(names)
+        assert rdb.extract_calcs(data, {}, str(tmp_path / outdir))["calcs"] == 53
+        data.close()
+    assert snapshot(str(tmp_path / "out1")) == snapshot(str(tmp_path / "out2"))
+    # A dictionary that is there already is not stored again
+    copy = str(tmp_path / "copy.db")
+    shutil.copyfile(paths[0], copy)
+    again = rdb.merge_dbs(str(tmp_path / "again"), [ paths[0], copy ])
+    assert again["calcs"] == 28 and again["members"][1]["replaced"] == 28
+    con = rdb.open_db(again["path"])
+    assert con.execute("SELECT count(*) FROM dict").fetchone()[0] == 3
+    assert rdb.verify_db(con) == []
+    con.close()
+
+def test_manifest(two, tmp_path):
+    first, second, old, new = two
+    withdraw(second, [ key3 ])
+    output   = str(tmp_path / "set.json")
+    manifest = rdb.write_manifest(output, [ first, second ], "My data set")
+    with open(output, "r") as inf:
+        assert json.load(inf) == manifest
+    assert manifest["description"] == "My data set"
+    assert [ ( e["file"], e["name"], e["description"], e["calculations"], e["withdrawn"] )
+             for e in manifest["databases"] ] == \
+        [ ( "first.db", "first", "The first", 4, 0 ), ( "second.db", "second", "The second", 3, 1 ) ]
+    for entry, path in zip(manifest["databases"], [ first, second ]):
+        assert entry["size"] == os.path.getsize(path)
+        assert entry["sha256"] == rdb.hashlib.sha256(read_bytes(path)).hexdigest()
+    # The manifest stands for the databases, in its order
+    assert set_keys([ output ]) == set_keys([ first, second ]) and len(set_keys([ output ])) == 5
+    for member in rdb.expand_databases([ output ]):
+        member["con"] = rdb.open_db(member["path"])
+        assert rdb.verify_member(member) == []
+        member["con"].close()
+    # Also when all of it is moved
+    moved = str(tmp_path / "moved")
+    os.makedirs(moved)
+    for f in [ "set.json", "first.db", "second.db" ]:
+        shutil.copyfile(str(tmp_path / f), os.path.join(moved, f))
+    assert len(set_keys([ os.path.join(moved, "set.json") ])) == 5
+    # A manifest of a manifest and one more database
+    os.makedirs(str(tmp_path / "sub"))
+    third = rdb.create_db(str(tmp_path / "sub" / "third"))
+    again = rdb.write_manifest(output, [ output, third ])
+    assert [ e["file"] for e in again["databases"] ] == [ "first.db", "second.db", os.path.join("sub", "third.db") ]
+    # A database that changed, or that is not there
+    remove_indices(os.path.join(moved, "second.db"), [ "0202" ])
+    con = sqlite3.connect(os.path.join(moved, "second.db"))
+    con.execute("VACUUM")
+    con.close()
+    members = rdb.expand_databases([ os.path.join(moved, "set.json") ], check=False)
+    members[1]["con"] = rdb.open_db(members[1]["path"])
+    problems = rdb.verify_member(members[1])
+    members[1]["con"].close()
+    assert len(problems) == 2 and "manifest" in problems[0] and "checksum" in problems[1]
+    if os.path.getsize(os.path.join(moved, "second.db")) != os.path.getsize(second):
+        with pytest.raises(rdb.DBError):
+            rdb.DataSet([ os.path.join(moved, "set.json") ])
+    os.remove(os.path.join(moved, "first.db"))
+    with pytest.raises(rdb.DBError):
+        rdb.DataSet([ os.path.join(moved, "set.json") ])
+    # Only a manifest is replaced
+    for path in [ first, str(tmp_path / "notes.json") ]:
+        if not os.path.exists(path):
+            with open(path, "w") as outf:
+                outf.write("{ \"my\": \"notes\" }\n")
+        content = read_bytes(path)
+        with pytest.raises(rdb.DBError):
+            rdb.write_manifest(path, [ first, second ])
+        assert read_bytes(path) == content
+    with pytest.raises(rdb.DBError):
+        rdb.DataSet([ str(tmp_path / "notes.json") ])
+    assert sorted(os.listdir(str(tmp_path))) == sorted([ "calcs", "first.db", "second.db", "set.json",
+                                                         "moved", "sub", "notes.json" ])
+
+def test_command_line_several(two, tmp_path):
+    first, second, old, new = two
+    cwd = str(tmp_path)
+    run = run_script([ "list", "first", "second" ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert len(run.stdout.splitlines()) == 7 and "database" in run.stdout.splitlines()[0]
+    assert run.stdout.count("first.db") == 3 and run.stdout.count("second.db") == 3
+    # Withdrawing asks first, and needs to know where the calculations are
+    args = [ "withdraw", "second", "-index", "0203", "-reason", "wrong geometry" ]
+    run = run_script(args + [ "-yes" ], cwd)
+    assert run.returncode != 0 and "-in" in run.stderr
+    run = run_script(args + [ "-in", "second", "-yes" ], cwd)
+    assert run.returncode != 0 and "remove" in run.stderr
+    run = subprocess.run([ sys.executable, os.path.join(top, "results_db.py") ] + args + [ "-in", "first" ],
+                         cwd=cwd, input="no\n", capture_output=True, text=True)
+    assert run.returncode == 0 and "Nothing is withdrawn" in run.stdout
+    run = run_script([ "list", "second", "-withdrawn" ], cwd)
+    assert run.returncode == 0 and len(run.stdout.splitlines()) == 1
+    run = run_script(args + [ "-in", "first", "-yes" ], cwd)
+    assert run.returncode == 0 and "Listed 1 calculations as withdrawn" in run.stdout, run.stderr
+    run = run_script([ "list", "first", "second", "-withdrawn" ], cwd)
+    assert "second.db" in run.stdout and "wrong geometry" in run.stdout and len(run.stdout.splitlines()) == 2
+    run = run_script([ "list", "first", "second", "-count", "-type", "dimer-scans" ], cwd)
+    assert run.stdout.splitlines()[1].split() == [ "sapt2+", "aug-cc-pvdz", "dimer-scans", "methanol#water", "2" ]
+    # The other commands that read
+    run = run_script([ "info", "first", "second" ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert "Databases    2" in run.stdout and "Calculations 5" in run.stdout
+    run = run_script([ "energies", "first", "second", "-term", "InteractionEnergy" ], cwd)
+    assert run.returncode == 0 and len(run.stdout.splitlines()) == 3
+    run = run_script([ "sql", "first", "second", "SELECT db, count(*) FROM calc GROUP BY db ORDER BY db" ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert [ line.split() for line in run.stdout.splitlines()[1:] ] == [ [ "first.db", "2" ], [ "second.db", "3" ] ]
+    run = run_script([ "manifest", "first", "second", "-o", "set.json", "-desc", "All of it" ], cwd)
+    assert run.returncode == 0 and "2 databases" in run.stdout, run.stderr
+    run = run_script([ "verify", "set.json" ], cwd)
+    assert run.returncode == 0 and run.stdout.count("is intact") == 2, run.stdout + run.stderr
+    run = run_script([ "extract", "set.json", "-o", "out", "-type", "dimer-scans" ], cwd)
+    assert run.returncode == 0 and "6 files of 2 calculations" in run.stdout
+    run = run_script([ "merge", "all", "set.json", "-desc", "Merged" ], cwd)
+    assert run.returncode == 0 and "with 5 calculations" in run.stdout, run.stderr
+    run = run_script([ "info", "all" ], cwd)
+    assert "Calculations 5" in run.stdout and "Withdrawn    1" in run.stdout
+    run = run_script([ "verify", "all", "first" ], cwd)
+    assert run.returncode == 0 and run.stdout.count("is intact") == 2
+    # A database that is not what the manifest says
+    run = run_script([ "remove", "second", "-index", "0401", "-yes" ], cwd)
+    assert run.returncode == 0
+    run = run_script([ "verify", "set.json" ], cwd)
+    assert run.returncode != 0 and "manifest" in run.stdout
+    # Taking a calculation off the list again
+    run = run_script([ "withdraw", "second", "-index", "0203", "-undo", "-yes" ], cwd)
+    assert run.returncode == 0 and "Took 1 calculations off" in run.stdout, run.stderr
+    run = run_script([ "list", "second", "-withdrawn" ], cwd)
+    assert len(run.stdout.splitlines()) == 1
+    # Commands that write take one database
+    run = run_script([ "remove", "set.json", "-index", "0201", "-yes" ], cwd)
+    assert run.returncode != 0
+
+def test_molprop_of_several_databases(two, tmp_path, monkeypatch):
+    need_molprop_modules()
+    first, second, old, new = two
+    withdraw(second, [ key3 ])
+    merged = rdb.merge_dbs(str(tmp_path / "merged"), [ first, second ])["path"]
+    work   = str(tmp_path / "work")
+    os.makedirs(work)
+    monkeypatch.chdir(work)
+    files = []
+    for names in [ [ first, second ], [ merged ] ]:
+        data   = rdb.DataSet(names, energies=True)
+        output = os.path.join(work, "out%d.xml" % len(files))
+        try:
+            summary = rdb.write_molprop_file(data, "", {}, output, os.path.join(work, "out.log"),
+                                             { "compounds": compounds })
+        finally:
+            data.close()
+        assert summary["calcs"] == 5
+        files.append(read_bytes(output))
+    assert files[0] == files[1]
+    assert files[0].count(b"<experiment") >= 4 and b"methanol#water" in files[0]
