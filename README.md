@@ -51,29 +51,16 @@ Some more information is available directly from the script, by
 ```
 
 ## Extracting inputs for ACT
-Two steps are needed to extract the information from the Psi4 log files. First, run the following command:
+The results of the calculations are read from the Psi4 log files and stored in a results database, from
+which the *molprop* file for the Alexandria Chemistry Toolkit is written:
 ```
-nohup ./generate_json.py &
+./results_db.py create mydata
+./results_db.py add mydata.db -method MP2 -basis aug-cc-pvtz
+./results_db.py molprop mydata.db -method MP2 -basis aug-cc-pvtz -o new.xml
 ```
-which will read the Psi4 log file and summarize the information in a small json file for each calculation. Debugging output will be stored in the nohup.out file and file called *generate_json.log*. Please check the content of these files after running the command.
-Note that you can select the level of theory to be used and that the default is the same for all scripts.
-The above script uses the multiprocessing Python library to speed up the reading of log files, and it will skip directories where there is a results.json file already. You can however use the -f flag to force the script to redo everything. See
-```
-./generate_json.py -h
-```
-for more information.
-
-The second step is to store the information from the json files to the *molprop* format that the Alexandria Chemistry Toolkit can use.
-To create a molprop file, run:
-```
-./write_molprop.py -o new.xml
-```
-The script will create a log file with diagnostics as well.
-
-The bonds in the compounds are taken from reference structures, one file *name.sdf* for each compound,
-in the directory given by the -compounds flag (default *COMPOUNDS*). For a compound without a reference
-structure the bonds are determined from the coordinates of the calculations instead, which is noted
-in the log file.
+See the next section for the details. The scripts *json2curve.py*, *results2xyz.py* and *create_dimer_pdb.py*
+read the file *results.json* in the directory of a calculation. To get those files, add the calculations with
+the flag -write_json, or extract them from a database.
 
 ## Storing calculations in a results database
 Finished calculations can be stored in a results database, a single file that holds the Psi4 log file,
@@ -86,8 +73,7 @@ Make a database and add all calculations at one level of theory to it:
 ./results_db.py create mydata -desc "SAPT2+ energies of dimers"
 ./results_db.py add mydata.db -method sapt2+ -basis aug-cc-pvdz
 ```
-The second command reads the log files below the directory *sapt2+-aug-cc-pvdz*, like *generate_json.py* does,
-so there is no need to run that script first. Only calculations with a correct and complete log file are added.
+The second command reads the log files below the directory *sapt2+-aug-cc-pvdz*. Only calculations with a correct and complete log file are added.
 The others are counted on the screen and listed with the reason in the file *results_db.log*.
 Calculations that are in the database already are skipped, so you can run the command again when more
 calculations have finished. No file in the directories is changed or removed. With the flag -write_json the
@@ -125,10 +111,13 @@ A molprop file for the Alexandria Chemistry Toolkit can be written directly from
 ```
 ./results_db.py molprop mydata.db -method sapt2+ -basis aug-cc-pvdz -o new.xml
 ```
-This gives the same file as *write_molprop.py* gives for the directories with those calculations. The
-calculations are selected with the flags above, all selected levels of theory go to the one file, and the
-flags -compounds, -dEmax, -rmax, -rmin, -dimsel, -deltaHF, -se and -ref have the same meaning as in *write_molprop.py*.
-The reference structures (-compounds) are not in the database, they are read from the directory as before.
+The calculations are selected with the flags above, and all selected levels of theory go to the one file.
+The bonds in the compounds are taken from reference structures, one file *name.sdf* for each compound,
+in the directory given by the -compounds flag (default *COMPOUNDS*); these are not in the database. For a
+compound without a reference structure the bonds are determined from the coordinates of the calculations
+instead, which is noted in the log file (-g, default *molprop.log*). See `./results_db.py molprop -h` for the
+other flags, like -dEmax, -rmax, -rmin, -dimsel, -deltaHF and -se. If the program *alexandria* is found, the
+file is processed by `alexandria edit_mp`.
 
 To remove calculations from a database:
 ```
@@ -199,7 +188,7 @@ The script needs Python 3.14 or newer, or else the Python package *zstandard*
 for more information.
 
 ## Tests
-The directory *tests* has tests of the reader of Psi4 log files and of the results database, on a few small
+The directory *tests* has tests of the reader of Psi4 log files (*psi4reader.py*), of the results database and of the molprop writer (*molprop_writer.py*), on a few small
 Psi4 calculations. Run them with
 ```
 pytest tests

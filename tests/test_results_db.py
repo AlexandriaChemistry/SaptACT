@@ -1,5 +1,5 @@
 '''Tests of results_db.py and of the reader of Psi4 log files in
-generate_json.py. Run them with
+psi4reader.py. Run them with
 
     pytest tests
 
@@ -14,7 +14,7 @@ import pytest
 here = os.path.dirname(os.path.abspath(__file__))
 top  = os.path.dirname(here)
 sys.path.insert(0, top)
-import generate_json as gj
+import psi4reader as p4r
 import results_db as rdb
 
 data  = os.path.join(here, "data")
@@ -113,10 +113,10 @@ def test_reader_gives_reference_results(tree):
     assert len(found) == ncalc
     for reldir, lot, calc, system, index in found:
         logfile = os.path.join(tree, reldir, index + ".log.gz")
-        results, msgs = gj.read_psi4_log(logfile, lot, calc, system.split("#"),
+        results, msgs = p4r.read_psi4_log(logfile, lot, calc, system.split("#"),
                                          monoq, index, system)
         assert results == reference(reldir), reldir
-        assert gj.json_text(results).encode() == read_bytes(os.path.join(data, reldir, "results.json"))
+        assert p4r.json_text(results).encode() == read_bytes(os.path.join(data, reldir, "results.json"))
     # The reader leaves everything as it was
     assert os.getcwd() == cwd
     assert snapshot(tree) == before
@@ -124,46 +124,34 @@ def test_reader_gives_reference_results(tree):
 def test_reader_rejects_what_is_not_correct(tree):
     reldir  = os.path.join(sapt, "0201")
     logfile = os.path.join(tree, reldir, "0201.log.gz")
-    lines   = gj.read_log_lines(logfile)
+    lines   = p4r.read_log_lines(logfile)
     comps   = [ "methanol", "water" ]
     # Half a log file
-    results, msgs = gj.read_psi4_log(logfile, "sapt2+-aug-cc-pvdz", "scans", comps, monoq,
+    results, msgs = p4r.read_psi4_log(logfile, "sapt2+-aug-cc-pvdz", "scans", comps, monoq,
                                      "0201", "methanol#water", lines=lines[:len(lines)//2])
     assert results is None and len(msgs) > 0
     # A compound that is not known
-    results, msgs = gj.read_psi4_log(logfile, "sapt2+-aug-cc-pvdz", "scans", [ "methanol", "nonsense" ],
+    results, msgs = p4r.read_psi4_log(logfile, "sapt2+-aug-cc-pvdz", "scans", [ "methanol", "nonsense" ],
                                      monoq, "0201", "methanol#nonsense")
     assert results is None and "nonsense" in msgs[0]
     # Compounds with another number of atoms than in the log file
-    results, msgs = gj.read_psi4_log(logfile, "sapt2+-aug-cc-pvdz", "scans", [ "water", "water" ],
+    results, msgs = p4r.read_psi4_log(logfile, "sapt2+-aug-cc-pvdz", "scans", [ "water", "water" ],
                                      monoq, "0201", "water#water")
     assert results is None
     # An unknown SAPT level, and no file at all
-    results, msgs = gj.read_psi4_log(logfile, "sapt9-aug-cc-pvdz", "scans", comps, monoq,
+    results, msgs = p4r.read_psi4_log(logfile, "sapt9-aug-cc-pvdz", "scans", comps, monoq,
                                      "0201", "methanol#water")
     assert results is None
-    results, msgs = gj.read_psi4_log(os.path.join(tree, "none.log"), "MP2-aug-cc-pvtz", "sp",
+    results, msgs = p4r.read_psi4_log(os.path.join(tree, "none.log"), "MP2-aug-cc-pvtz", "sp",
                                      [ "water" ], monoq, "none", "water")
     assert results is None
 
 def test_sapt_level_for_any_basis_set(tree):
     logfile = os.path.join(tree, sapt, "0201", "0201.log.gz")
-    results, msgs = gj.read_psi4_log(logfile, "sapt2+-aug-cc-pvtz", "scans", [ "methanol", "water" ],
+    results, msgs = p4r.read_psi4_log(logfile, "sapt2+-aug-cc-pvtz", "scans", [ "methanol", "water" ],
                                      monoq, "0201", "methanol#water")
     assert results is not None
     assert results["energies"] == reference(os.path.join(sapt, "0201"))["energies"]
-
-def test_generate_json_writes_results(tree):
-    cwd = os.getcwd()
-    for reldir, lot, calc, system, index in calc_dirs(tree):
-        workdir = os.path.join(tree, reldir)
-        gj.do_one(workdir, lot, calc, system.split("#"), monoq, index, system, False, False, False)
-        assert read_bytes(os.path.join(workdir, "results.json")) == read_bytes(os.path.join(data, reldir, "results.json"))
-        # The log file is not touched, and a correct file is left alone
-        assert os.path.exists(os.path.join(workdir, index + ".log.gz"))
-        gj.do_one(workdir, lot, calc, system.split("#"), monoq, index, system, False, False, False)
-        assert not os.path.exists(os.path.join(workdir, "results.json.bak"))
-    assert os.getcwd() == cwd
 
 # ----------------------------------------------------------------------
 # create
@@ -224,7 +212,7 @@ def test_add(tree, db):
     for calc_id, method, basis, calctype, system, index, jobtype, natom, added in rows:
         reldir = os.path.join(method + "-" + basis, calctype, system, index)
         ref    = reference(reldir)
-        # The results are those of generate_json.py
+        # The results are those of the reader
         name, content = rdb.read_file(con, dicts, calc_id, "results")
         assert name == "results.json"
         assert content == read_bytes(os.path.join(data, reldir, "results.json"))
@@ -958,24 +946,30 @@ def test_command_line_remove(tree, db, tmp_path):
 
 compounds = os.path.join(here, "compounds")
 
-def run_write_molprop(args:list, cwd:str):
-    env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    return subprocess.run([ sys.executable, os.path.join(top, "write_molprop.py") ] + args,
-                          cwd=cwd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
-
 def need_molprop_modules():
-    # What write_molprop.py uses, from ACT-utilities and RDKit
+    # What molprop_writer.py uses, from ACT-utilities and RDKit
     for module in [ "mol_csv_api", "molprops", "rdkit" ]:
         pytest.importorskip(module)
 
-def test_molprop_same_as_write_molprop(tree, db, tmp_path):
+def directory_molprop(topdir:str, method:str, basis:str, output:str, logfn:str, options:dict):
+    '''Write a molprop file from the directories with results.json
+    files below topdir, with the same code as from a database.'''
+    from directory_source import DirectorySource
+    source = DirectorySource(os.path.join(topdir, method + "-" + basis))
+    rdb.write_molprop_sources([ ( method, basis, source ) ], output, logfn, options)
+
+# The flags of the molprop command and the options they set
+molprop_flags = { "-se": ( "skipESP", True ), "-deltaHF": ( "deltaHF", True ) }
+
+def test_molprop_same_as_directories(tree, db, tmp_path, monkeypatch):
     need_molprop_modules()
-    # The directories with results.json files, for write_molprop.py
+    # The directories with results.json files
     full = str(tmp_path / "full")
     shutil.copytree(data, full)
     work = str(tmp_path / "work")
     os.makedirs(work)
+    # The alexandria program writes its log file here
+    monkeypatch.chdir(work)
     add_all(db, tree)
     before = read_bytes(db)
     # There is a reference structure for water only, the bonds of
@@ -991,8 +985,13 @@ def test_molprop_same_as_write_molprop(tree, db, tmp_path):
         mine = os.path.join(work, "db-" + tag + ".xml")
         ref  = os.path.join(work, "dir-" + tag + ".xml")
         args = [ "-method", method, "-basis", basis, "-compounds", compounds ] + extra
-        run  = run_write_molprop(args + [ "-o", ref, "-g", os.path.join(work, "dir.log") ], full)
-        assert run.returncode == 0, run.stderr
+        opts = { "compounds": compounds }
+        for flag in extra:
+            if flag in molprop_flags:
+                opts[molprop_flags[flag][0]] = molprop_flags[flag][1]
+        if "-dEmax" in extra:
+            opts["deltaEmax"] = float(extra[extra.index("-dEmax")+1])
+        directory_molprop(full, method, basis, ref, os.path.join(work, "dir.log"), opts)
         run  = run_script([ "molprop", db ] + args + [ "-o", mine, "-g", os.path.join(work, "db.log") ], work)
         assert run.returncode == 0, run.stderr
         assert "Wrote" in run.stdout
@@ -1005,7 +1004,6 @@ def test_molprop_same_as_write_molprop(tree, db, tmp_path):
     # Nothing but the output and the log files was written
     assert read_bytes(db) == before
     assert [ f for f in os.listdir(work) if f.startswith("molprop-") ] == []
-    assert not os.path.exists(os.path.join(work, "temptemp.xml"))
 
 def test_molprop_selection(tree, db, tmp_path, monkeypatch):
     need_molprop_modules()
@@ -1062,9 +1060,9 @@ def test_molprop_incomplete_dipole(tree, db, tmp_path, monkeypatch):
         json.dump(results, outf)
     work = str(tmp_path / "work")
     os.makedirs(work)
-    run = run_write_molprop([ "-method", "MP2", "-basis", "aug-cc-pvtz", "-compounds", compounds,
-                              "-o", os.path.join(work, "out.xml"), "-g", os.path.join(work, "out.log") ], full)
-    assert run.returncode == 0, run.stderr
+    monkeypatch.chdir(work)
+    directory_molprop(full, "MP2", "aug-cc-pvtz", os.path.join(work, "out.xml"), os.path.join(work, "out.log"),
+                      { "compounds": compounds })
     with open(os.path.join(work, "out.log"), "r") as inf:
         assert "Incomplete dipole" in inf.read()
     assert b"water" in read_bytes(os.path.join(work, "out.xml"))
@@ -1475,7 +1473,7 @@ hi_dir  = os.path.join("MP2-aug-cc-pvtz", "monomer-sp", "hydrogen-iodide", "0000
 hi_q    = { "hydrogen-iodide": { "charge": 0, "mult": 1, "natom": 2 } }
 
 def read_hi(logfile:str, lines:list=None):
-    return gj.read_psi4_log(logfile, "MP2-aug-cc-pvtz", "sp", [ "hydrogen-iodide" ], hi_q,
+    return p4r.read_psi4_log(logfile, "MP2-aug-cc-pvtz", "sp", [ "hydrogen-iodide" ], hi_q,
                             "0000", "hydrogen-iodide", lines=lines)
 
 def test_reader_finite_differences():
@@ -1490,10 +1488,10 @@ def test_reader_finite_differences():
     atoms = results["mols"][0]["atoms"]
     assert [ atom["elem"] for atom in atoms ] == [ "I", "H" ]
     # The reference geometry, converted from Bohr
-    assert atoms[1]["coords"][2] == pytest.approx(2.675392275651*gj.Bohr, abs=1e-9)
+    assert atoms[1]["coords"][2] == pytest.approx(2.675392275651*p4r.Bohr, abs=1e-9)
     # The MP2 energy of the reference calculation, as Psi4 prints it at the end
     assert results["energies"]["energy"] == pytest.approx(-295.4856849574, abs=1e-9)
-    lines = gj.read_log_lines(logfile)
+    lines = p4r.read_log_lines(logfile)
     # A job that stopped before the finite differences were done
     stop = [ i for i, line in enumerate(lines) if line.find("FiniteDifference Results") >= 0 ][0]
     results, msgs = read_hi(logfile, lines[:stop])
