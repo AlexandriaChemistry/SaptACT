@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-import glob, json, os, sys, math
+import json, os, sys, math
 from enum import Enum
 # From ACT-utilities
 import molprops
@@ -101,13 +101,11 @@ class Psi4Files:
         self.json      = json
         self.firstDone = False
 
-    def do_read_json(self, dataFile:str)->dict:
-        with open(dataFile, "r") as data:
-            myjson = json.load(data)
-        jt = "jobtype"
-        if jt in myjson:
-            self.jobtype = myjson[jt]
-        return myjson
+    def update_energy_minimum(self, energy:float):
+        '''Pass the interaction energy of one of the calculations of
+        this complex, to find the lowest one.'''
+        if energy < self.edimerMin:
+            self.edimerMin = energy
 
     def add_props(self, myexp, mydict, temperature:float, logf):
         # Add electrostatic stuff
@@ -115,10 +113,10 @@ class Psi4Files:
         if "alpha" in mydict:
             alp     = mydict["alpha"]
             if None == alp:
-                logf.write("Empty alpha in %s/%s\n" % ( os.getcwd(), self.dataFile ))
+                logf.write("Empty alpha in %s/%s\n" % ( self.where, self.dataFile ))
             else:
                 if verbose:
-                    logf.write("In %s\n" % os.getcwd())
+                    logf.write("In %s\n" % self.where)
                     logf.write("Found alpha {}\n".format(alp))
                 average = str((alp["XX"]+alp["YY"]+alp["ZZ"])/3.0)
                 myexp.add_polarisability(mytype, "Angstrom3", temperature, average, 0,
@@ -127,7 +125,9 @@ class Psi4Files:
         if "Dipole" in mydict:
             dip = mydict["Dipole"]
             if None == dip:
-                logf.write("Empty dipole in %s/%s\n" % ( os.getcwd(), self.dataFile ))
+                logf.write("Empty dipole in %s/%s\n" % ( self.where, self.dataFile ))
+            elif not all(k in dip for k in [ "X", "Y", "Z", "unit" ]):
+                logf.write("Incomplete dipole in %s/%s\n" % ( self.where, self.dataFile ))
             else:
                 average = str(math.sqrt(dip["X"]**2 + dip["Y"]**2 + dip["Z"]**2))
                 myexp.add_dipole(mytype, dip["unit"], temperature, average, 0,
@@ -135,7 +135,9 @@ class Psi4Files:
         if "Quadrupole" in mydict:
             quad = mydict["Quadrupole"]
             if None == quad:
-                logf.write("Empty quadrupole in %s/%s\n" % ( os.getcwd(), self.dataFile ))
+                logf.write("Empty quadrupole in %s/%s\n" % ( self.where, self.dataFile ))
+            elif not all(k in quad for k in [ "XX", "YY", "ZZ" ]):
+                logf.write("Incomplete quadrupole in %s/%s\n" % ( self.where, self.dataFile ))
             else:
                 quad_trace = (quad["XX"]+quad["YY"]+quad["ZZ"])/3.0
                 myexp.add_quadrupole(mytype, "B", temperature,
@@ -158,26 +160,36 @@ class Psi4Files:
     def read(self, args,
              molnames:list, act_mols:Molecules, calc:str, mycomplex:str, filename:str,
              ahof,
-             temperature:float, potential:list, logf)->Psi4Error:
+             temperature:float, potential:list, logf,
+             mydict:dict, where:str)->Psi4Error:
+        '''Add one calculation to the molprop. mydict is the content of
+        its results.json, or None if there are no results. Note that
+        mydict may be changed. potential holds the points of the
+        electrostatic potential, if any. where tells where the
+        calculation comes from and is used in messages only. Neither
+        files nor the working directory are used.'''
         global hasPrintedIncomplete
         self.status = Psi4Error.OK
         nfrag = len(mycomplex)
         self.dataFile = "results.json"
+        self.where    = where
         energies = "energies"
         mols     = "mols"
         atoms    = "atoms"
-        if not os.path.exists(self.dataFile):
+        if mydict is None:
             self.status = Psi4Error.MissingJson
             return self.status
         else:
-            mydict = self.do_read_json(self.dataFile)
+            jt = "jobtype"
+            if jt in mydict:
+                self.jobtype = mydict[jt]
             if (len(mydict.keys()) == 0 or 
                 (energies in mydict and len(mydict[energies]) == 0) or
                 not mols in mydict or
                 (mols in mydict and len(mydict[mols]) == 0)):
                 self.status = Psi4Error.IncompleteJson
             if (len(molnames) != self.nmols or 
-                len(molnames) != len(mydict[mols])):
+                len(molnames) != len(mydict.get(mols, []))):
                 self.status = Psi4Error.InconsistentJson
         if self.status != Psi4Error.OK:
             return self.status
@@ -197,7 +209,7 @@ class Psi4Files:
             else:
                 useForces = False
         if verbose:
-            logf.write("Found forces in %s: %s\n" % ( os.getcwd(), useForces ) )
+            logf.write("Found forces in %s: %s\n" % ( where, useForces ) )
         # Create new experiment
         myexp = molprops.Experiment("Theory", args.reference, "Psi4", args.method, args.basis,
                                     "conformation", self.jobtype, filename, useForces)
@@ -229,7 +241,7 @@ class Psi4Files:
             forces   = []
             myatoms  = []
             if not atoms in mydict[mols][k]:
-                logf.write("Incomplete json in %s/%s\n" % ( os.getcwd(), self.dataFile) )
+                logf.write("Incomplete json in %s/%s\n" % ( where, self.dataFile) )
                 continue
             natom    = len(mydict[mols][k][atoms])
             for j in range(natom):
@@ -302,7 +314,7 @@ class Psi4Files:
         # This has to come after the atoms because we need the elements here
         if not energies in mydict:
             self.status = Psi4Error.IncompleteJson
-            logf.write("No key %s in %s/%s\n" % ( energies, os.getcwd(), self.dataFile ) )
+            logf.write("No key %s in %s/%s\n" % ( energies, where, self.dataFile ) )
         else:
             if len(molnames) == 2:
                 # We have a dimer
@@ -353,7 +365,7 @@ class Psi4Files:
                         myexp.add_energy(energy, "Hartree", 0, "gas", mydict[energies][energy])
                 else:
                     logf.write("Skipping energies in %s because of %s" %
-                               ( os.getcwd(), psi4msg(self.status) ) )
+                               ( where, psi4msg(self.status) ) )
             else:
                 # Monomers
                 unit = "Hartree"
@@ -374,11 +386,11 @@ class Psi4Files:
                 if mydist > args.rmax:
                     self.status = Psi4Error.LargeDistance
                     logf.write("Distance (%g) too large (max %g) between compounds in %s\n" %
-                               ( mydist, args.rmax, os.getcwd() ) )
+                               ( mydist, args.rmax, where ) )
                 elif mydist < args.rmin:
                     self.status = Psi4Error.ShortDistance
                     logf.write("Distance (%g) too short (max %g) between compounds in %s\n" %
-                               ( mydist, args.rmin, os.getcwd() ) )
+                               ( mydist, args.rmin, where ) )
         if self.status ==  Psi4Error.OK and len(potential) > 0:
             self.add_potential(potential, myexp)
         if self.status == Psi4Error.OK:
@@ -399,24 +411,6 @@ class Psi4Files:
 
     def status(self)->Psi4Error:
         return self.status
-
-    def find_energy_minimum(self):
-        # First extract the lowest energy for this complex
-        curdir = os.getcwd()
-        for index in glob.glob("*"):
-            if not os.path.isdir(index):
-                continue
-            os.chdir(index)
-            rj = "results.json"
-            if os.path.exists(rj):
-                mydict = self.do_read_json(rj)
-                ee = "energies"
-                ie = "InteractionEnergy"
-                if ee in mydict and ie in mydict[ee]:
-                    ener = mydict[ee][ie]
-                    if ener < self.edimerMin:
-                        self.edimerMin = ener;
-            os.chdir(curdir)
 
 if __name__ == "__main__":
     # Do nothing

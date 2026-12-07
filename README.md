@@ -121,6 +121,15 @@ For anything else you can use an SQL query, which can only read from the databas
 ```
 The tables are listed by `./results_db.py sql -h`.
 
+A molprop file for the Alexandria Chemistry Toolkit can be written directly from a database:
+```
+./results_db.py molprop mydata.db -method sapt2+ -basis aug-cc-pvdz -o new.xml
+```
+This gives the same file as *write_molprop.py* gives for the directories with those calculations. The
+calculations are selected with the flags above, all selected levels of theory go to the one file, and the
+flags -compounds, -dEmax, -rmax, -rmin, -dimsel, -deltaHF, -se and -ref have the same meaning as in *write_molprop.py*.
+The reference structures (-compounds) are not in the database, they are read from the directory as before.
+
 To remove calculations from a database:
 ```
 ./results_db.py remove mydata.db -system water#ammonia -index 0261
