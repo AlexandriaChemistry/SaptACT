@@ -2,13 +2,15 @@
 
 import os, sys, glob, argparse, shutil
 
+# From ACT-utilities
 import molprops
 import get_mol_dict as gmd
 from atomic_heat_of_formation import *
-from run_calcs  import special_basis, get_monoq, get_dimer_selection, get_monomer_selection, get_diatomics
 from elements import *
-from psi4files  import *
 from mol_csv_api import *
+# Local code
+from run_calcs  import special_basis, get_dimer_selection, get_monomer_selection, get_diatomics
+from psi4files  import *
 
 write_xml_debug   = False
 
@@ -63,7 +65,7 @@ def add_one_diatomic(molname:str, diatomic:dict,
     mp1  = molprops.Molprop(molname)
     MD   = gmd.MoleculeDict()
     qtot = diatomic["chargei"] + diatomic["chargej"]
-    if not MD.from_coords_elements(elements, coords, qtot):
+    if not MD.from_coords_elements(molname, elements, coords, qtot):
         print("Cannot analyze coordinates")
         os.chdir(olddir)
         return None
@@ -75,7 +77,7 @@ def add_one_diatomic(molname:str, diatomic:dict,
             mp1.add_bond(b[0], b[1], MD.bonds[b])
     else:
         MD1   = gmd.MoleculeDict()
-        if not MD1.from_coords_elements(elements[:1], coords[:1], diatomic["chargei"]):
+        if not MD1.from_coords_elements("unknown", elements[:1], coords[:1], diatomic["chargei"]):
             print("Cannot analyze coordinates")
             os.chdir(olddir)
             return None
@@ -84,7 +86,7 @@ def add_one_diatomic(molname:str, diatomic:dict,
                                            atomprops[elements[0]]["mass"],
                                            MD1.formula))
         MD2   = gmd.MoleculeDict()
-        if not MD2.from_coords_elements(elements[1:], coords[1:], diatomic["chargej"]):
+        if not MD2.from_coords_elements("unknown", elements[1:], coords[1:], diatomic["chargej"]):
             print("Cannot analyze coordinates")
             os.chdir(olddir)
             return None
@@ -158,7 +160,7 @@ def read_esp(comp:str)->list:
                 index += 1
     return pot
 
-def get_dimerselection(selfile:str)->list:
+def get_dimerselection(selfile:str, act_mols:Molecules)->list:
     # Will return a list of dimer data including specific output files
     dimsel = {}
     with open(selfile, "r") as inf:
@@ -173,7 +175,7 @@ def get_dimerselection(selfile:str)->list:
     with open(mytmp, "w") as outf:
         for dim in dimsel.keys():
             outf.write("%s\n" % dim)
-    dims = get_dimer_selection(mytmp)
+    dims = get_dimer_selection(mytmp, act_mols)
     os.unlink(mytmp)
     for d in dims:
         if not d["pair"] in dimsel:
@@ -181,26 +183,28 @@ def get_dimerselection(selfile:str)->list:
         d["selection"] = dimsel[d["pair"]]
     return dims
 
-def add_dimers(mm:molprops.Molprop, Mol:Molecules, args:list, logf, ahof):
+def add_dimers(mm:molprops.Molprop, act_mols:Molecules, args:list, logf, ahof):
     lot = args.method + "-" + args.basis
     if not os.path.exists(lot):
         logf.write("No such LoT %s\n" % lot)
         return
-    monoq       = get_monoq()
     temperature = 0
     dimerlist   = []
     if None != args.selection:
         if None != args.dimerselection:
             sys.exit("Use only one of the options -selection and -dimsel")
-        dimerlist = get_dimer_selection(args.selection)
+        dimerlist = get_dimer_selection(args.selection, act_mols)
     elif None != args.dimerselection:
-        dimerlist = get_dimerselection(args.dimerselection)
+        dimerlist = get_dimerselection(args.dimerselection, act_mols)
+    startdir = os.getcwd()
     os.chdir(lot)
+    lotdir = os.getcwd()
     for calc in [ "opt", "scans" ]:
         dimers = "dimer-" + calc
         if not os.path.exists(dimers):
             continue
         os.chdir(dimers)
+        calcdir = os.getcwd()
         logf.write("Will try to add dimers for %s\n" % lot)
         for mycomplex in glob.glob("*"):
             if mycomplex == "fluoride#bromide":
@@ -219,7 +223,8 @@ def add_dimers(mm:molprops.Molprop, Mol:Molecules, args:list, logf, ahof):
                 logf.write("Skipping incomprehensible complex %s\n" % mycomplex)
                 continue
             os.chdir(mycomplex)
-            outfile = Psi4Files(mycomplex, molnames, args.json)
+            complexdir = os.getcwd()
+            outfile = Psi4Files(args.compounds, act_mols, mycomplex, molnames, args.json, logf)
             # Two compounds in a complex
             # First time around we need to add fragments
             if "opt" == calc:
@@ -243,34 +248,36 @@ def add_dimers(mm:molprops.Molprop, Mol:Molecules, args:list, logf, ahof):
                             continue
                     os.chdir(index)
                     potential = []
-                    status = outfile.read(args, molnames, monoq, calc, mycomplex, index,
-                                          Mols, ahof, temperature, potential,logf)
+                    status = outfile.read(args, molnames, act_mols, calc, mycomplex, index,
+                                          ahof, temperature, potential,logf)
                     if not status == Psi4Error.OK:
                         logf.write("%s:  %s\n" % (os.getcwd(), psi4msg(status) ) )
-                    os.chdir("..")
+                    os.chdir(complexdir)
             mm.add_molecule(outfile.molprop(), True)
-            os.chdir("..")
-        os.chdir("..")
-    os.chdir("..")
+            os.chdir(calcdir)
+        os.chdir(lotdir)
+    os.chdir(startdir)
 
-def add_monomers(mm:molprops.Molprop, Mol:Molecules, args:list, logf, ahof):
+def add_monomers(mm:molprops.Molprop, act_mols:Molecules, args:list, logf, ahof):
     lot = args.method + "-" + args.basis
     if not os.path.exists(lot):
         logf.write("No such LoT %s\n" % lot)
         return
-    monoq       = get_monoq()
     monomerlist = []
     if None != args.selection:
-        monomerlist = get_monomer_selection(args.selection)
+        monomerlist = get_monomer_selection(args.selection, act_mols)
     temperature = 0
     ahof        = AtomicHOF(None, temperature, False)
+    startdir = os.getcwd()
     os.chdir(lot)
+    lotdir = os.getcwd()
 
     for calc in [ "esp", "opt", "scans", "sp" ]:
         monomers = "monomer-" + calc
         if not os.path.exists(monomers):
             continue
         os.chdir(monomers)
+        calcdir = os.getcwd()
         logf.write("Will try to add monomers for %s jobtype %s\n" % (lot, calc))
         for mymol in glob.glob("*"):
             if not os.path.isdir(mymol):
@@ -282,9 +289,10 @@ def add_monomers(mm:molprops.Molprop, Mol:Molecules, args:list, logf, ahof):
             if myskip:
                 continue
             os.chdir(mymol)
+            moldir = os.getcwd()
             # Find compounds
             # First time around we need to add fragments
-            outfile = Psi4Files(mymol, [ mymol ], args.json)
+            outfile = Psi4Files(args.compounds, act_mols, mymol, [ mymol ], args.json, logf)
             for mysubdir in glob.glob("*"):
                 if not os.path.isdir(mysubdir):
                     continue
@@ -294,15 +302,15 @@ def add_monomers(mm:molprops.Molprop, Mol:Molecules, args:list, logf, ahof):
                     potential = read_esp(mymol)
                 if write_xml_debug:
                     logf.write("Will try to read data from %s\n" % mymol)
-                status = outfile.read(args, [ mymol ], monoq, calc, mymol, mysubdir,
-                                      Mols, ahof, temperature, potential, logf)
+                status = outfile.read(args, [ mymol ], act_mols, calc, mymol, mysubdir,
+                                      ahof, temperature, potential, logf)
                 if Psi4Error.OK != status:
                     logf.write("%s in %s\n" % ( psi4msg(status), os.getcwd() ))
-                os.chdir("..")
+                os.chdir(moldir)
             mm.add_molecule(outfile.molprop(), True)
-            os.chdir("..")
-        os.chdir("..")
-    os.chdir("..")
+            os.chdir(calcdir)
+        os.chdir(lotdir)
+    os.chdir(startdir)
 
 def parse_args():
     desc = "Extract data from calculations and store them in ACT molprop xml files."
@@ -322,6 +330,8 @@ def parse_args():
     parser.add_argument("-rmin", "--rmin", help="Shortest absolute distance in a dimer scan, distance in Angstrom. Default "+str(rmin), type=float, default=rmin)
     parser.add_argument("-sel", "--selection", help="Extract monomer and dimers based on compounds in a selection file, please provide file name with this flag", type=str, default=None)
     parser.add_argument("-dimsel", "--dimerselection", help="Extract dimer interactions based on particular calculations of compounds in a file, according to 'dimer/0xxx'. Please provide file name with this flag", type=str, default=None)
+    compounds = "COMPOUNDS"
+    parser.add_argument("-compounds", "--compounds", help="Directory with reference structures, name.sdf for each compound, from which the bonds are taken. For compounds without a file there the bonds are determined from the coordinates of the calculations. Default "+compounds, type=str, default=compounds)
     parser.add_argument("-o", "--output", help="Name of the output molprop file, default "+defname, type=str, default=defname)
     parser.add_argument("-v", "--verbose", help="Write debugging output", action="store_true")
     parser.add_argument("-deltaHF", "--deltaHF", help="Move the HF and MP2 correction from Induction to a specific InductionCorrrection", action="store_true")
@@ -333,6 +343,8 @@ def parse_args():
     ref = "Spoel2026a"
     parser.add_argument("-ref", "--reference", help="Reference to insert in molprop file, default  "+ref, type=str, default=ref)
     args = parser.parse_args()
+    # The script changes directory, therefore the absolute path is needed
+    args.compounds = os.path.abspath(args.compounds)
     return args
 
 if __name__ == "__main__":
@@ -341,22 +353,22 @@ if __name__ == "__main__":
         write_xml_debug = True
         molprops.set_molprops_debug(True)
     tempxml = "temptemp.xml"
+    act_mols = Molecules()
+    act_mols.read_default()
+    ahof = AtomicHOF(None, 0, False)
     with open(args.logfn, "w") as logf:
         mm   = molprops.Molprops()
         mm.open(tempxml)
         get_atomprops()
-        Mols = Molecules()
-        Mols.read_default()
-        ahof = AtomicHOF(None, 0, False)
         if False:
             diatomics = get_diatomics()
             for dim in diatomics.keys():
-                mp = add_one_diatomic(dim, diatomics[dim], Mols,
+                mp = add_one_diatomic(dim, diatomics[dim], act_mols,
                                       args.method, args.basis, args.deltaEmax, args.forceMax, args.rmax, ahof)
                 if mp:
                     mm.add_molecule(mp, True)
-        add_monomers(mm, Mols, args, logf, ahof)
-        add_dimers(mm, Mols, args, logf, ahof)
+        add_monomers(mm, act_mols, args, logf, ahof)
+        add_dimers(mm, act_mols, args, logf, ahof)
         mm.close()
         alex = "alexandria"
         if shutil.which(alex):

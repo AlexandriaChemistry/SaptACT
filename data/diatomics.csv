@@ -1,7 +1,7 @@
 Compound|ai|aj|formula|Electronic state|distance|chargei|chargej|mult|covalent|InChI
 dicarbon|C|C|C2|X ${}^1\Sigma_{g}^{+}$|1.2425|0|0|1|true|InChI=1S/C2/c1-2
-carbon-monofluoride|C|F|CF|X $^2\Pi$|1.2718|0|0|2|true|InChI=1S/CF/c1-2
-carbon-monohydride|C|H|CH|X $^2\Pi$|1.1199|0|0|2|true|InChI=1S/CH/h1H
+fluoromethylidyne|C|F|CF|X $^2\Pi$|1.2718|0|0|2|true|InChI=1S/CF/c1-2
+methylidyne|C|H|CH|X $^2\Pi$|1.1199|0|0|2|true|InChI=1S/CH/h1H
 dilithium|Li|Li|Li2|X $^1 \Sigma_{g}^{+}$|2.6729|0|0|1|true|InChI=1S/2Li
 lithium-hydride|Li|H|LiH|X $^1\Sigma^+$|1.5957|0|0|1|true|InChI=1S/Li.H
 cyano-radical|N|C|CN|X $^2\Sigma^+$|1.1718079|0|0|2|true|InChI=1S/CN/c1-2
@@ -27,9 +27,9 @@ carbon-monoxide|C|O|CO|X $^1\Sigma^+$|1.128323|0|0|1|true|InChI=1S/CO/c1-2
 carbon-monosulfide|C|S|CS|X $^1\Sigma^+$|1.534941|0|0|1|true|InChI=1S/CS/c1-2
 sulfur-monoxide|S|O|SO|X $^3\Sigma^-$|1.481087|0|0|3|true|InChI=1S/OS/c1-2
 boron-nitride|N|B|BN|X $^3\Pi$|1.281|0|0|3|true|InChI=1S/BN/c1-2
-phosphor-nitride|P|N|PN|X $^1\Sigma^+$|1.490866|0|0|1|true|InChI=1S/NP/c1-2
+phosphorus-nitride|P|N|PN|X $^1\Sigma^+$|1.490866|0|0|1|true|InChI=1S/NP/c1-2
 hydroxide-|O|H|OH-|X $^1\Sigma^+$|0.97|-1|0|1|true|InChI=1S/H2O/h1H2/p-1
-hydroxide|O|H|OH|X $^2\Pi$|0.96966|0|0|2|true|InChI=1S/HO/h1H
+hydroxyde|O|H|OH|X $^2\Pi$|0.96966|0|0|2|true|InChI=1S/HO/h1H
 nitric-oxide|O|N|NO|X $^2\Pi$|1.15077|0|0|2|true|InChI=1S/NO/c1-
 lithium-fluoride|Li|F|LiF|X $^1\Sigma^+$|1.563864|1|-1|1|false|InChI=1S/FH.Li/h1H;/q;+1/p-1
 lithium-chloride|Li|Cl|LiCl|X $^1\Sigma^+$|2.020673|1|-1|1|false|InChI=1S/ClH.Li/h1H;/q;+1/p-1
@@ -60,16 +60,16 @@ calcium-sulfide|Ca|S|CaS|X $^1\Sigma^+$|2.3178|2|-2|1|false|InChI=1S/Ca.S
 boron-monofluoride|B|F|BF|X $^1\Sigma^+$|1.266865|0|0|1|true|InChI=1S/BF/c1-2
 boron-monochloride|B|Cl|BCl|X $^1\Sigma^+$|1.7194925|0|0|1|true|InChI=1S/BCl/c1-2
 bromine-monoxide|Br|O|BrO|X $^2\Pi_{3/2}$|1.717|0|0|2|true|InChI=1S/BrO/c1-2
-chlorine-monoxide|Cl|O|ClO|X $^2\Pi$|1.596|0|0|2|true|InChI=1S/ClO/c1-2
+chlorine-oxide|Cl|O|ClO|X $^2\Pi$|1.596|0|0|2|true|InChI=1S/ClO/c1-2
 iodine-monoxide|I|O|IO|X $^2\Pi_{3/2}$|1.8677|0|0|2|true|InChI=1S/IO/c1-2
 lithium-monoxide|Li|O|LiO|X $^2\Pi$|1.69449|0|0|2|true|InChI=1S/LiO/c1-2
 nitric-oxide-ion|O|N|NO+|X $^1\Sigma^+$|1.06572|1|0|1|true|InChI=1S/NO/c1-2
-nitric-sulfide|S|N|NS|X $^2\Pi$|1.497067|0|0|2|true|InChI=1S/NS/c1-2
+nitrogen-sulfide|S|N|NS|X $^2\Pi$|1.497067|0|0|2|true|InChI=1S/NS/c1-2
 sodium-hydride|Na|H|NaH|X $^1\Sigma^+$|1.88652|0|0|1|true|InChI=1S/Na.H
 phosphorus-monofluoride|P|F|PF|X $^3\Sigma^-$|1.59259|0|0|3|true|InChI=1S/FP/c1-2
 phosphorus-monoxide|P|O|PO|X $^2\Pi$|1.47913|0|0|2|true|InChI=1S/OP/c1-2
 sulfur-monofluoride|S|F|SF|X $^2\Pi_{3/2}$|1.59946|0|0|2|true|InChI=1S/SF/c1-2
-sulfur-hydride|S|H|SH|X $^2\Pi$|1.34|0|0|2|true|InChI=1S/SH/c1-2
+mercapto|S|H|SH|X $^2\Pi$|1.34|0|0|2|true|InChI=1S/SH/c1-2
 disulfur|S|S|S2|$X \ ^3\Sigma_{u}^{-}$|1.94|0|0|3|true|InChI=1S/S2/c1-2
 #||||||||||
 # https://www.nist.gov/pml/diatomic-spectral-database||||||||||

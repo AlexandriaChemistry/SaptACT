@@ -6,6 +6,14 @@ You need to have a recent and working Psi4 installation, which you can obtain, f
 [conda](https://anaconda.org/conda-forge/psi4). For conda to work, you need to install 
 [miniconda](https://docs.anaconda.com/miniconda/).
 
+The scripts use the Python modules and the compound database (*alexandria.json*) of
+[ACT-utilities](https://github.com/AlexandriaChemistry/ACT-utilities), which you can install using
+```
+conda install -c alexandriachemistry -c conda-forge act-utilities
+```
+The charge and multiplicity of the compounds are taken from that database, therefore the names of
+the compounds in your selection file have to be present in it.
+
 ## Performing calculations
 You need to prepare a selection file that looks like
 ```
@@ -61,3 +69,8 @@ To create a molprop file, run:
 ./write_molprop.py -o new.xml
 ```
 The script will create a log file with diagnostics as well.
+
+The bonds in the compounds are taken from reference structures, one file *name.sdf* for each compound,
+in the directory given by the -compounds flag (default *COMPOUNDS*). For a compound without a reference
+structure the bonds are determined from the coordinates of the calculations instead, which is noted
+in the log file.

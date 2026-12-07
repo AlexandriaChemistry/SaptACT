@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 
 import glob, json, os, sys, math
+from enum import Enum
+# From ACT-utilities
 import molprops
 import get_mol_dict       as gmd
 from atomic_heat_of_formation import *
-from run_calcs  import special_basis
 from elements  import *
-from enum import Enum
 from mol_csv_api import *
+# Local code
+from run_calcs  import special_basis
 
 class Psi4Error(Enum):
     OK = 0
@@ -36,7 +38,7 @@ def psi4msg(p4:Psi4Error):
         Psi4Error.HighEnergy: "Psi4Error: Energy too high",
         Psi4Error.LargeDistance: "Psi4Error: Distance too large",
         Psi4Error.ShortDistance: "Psi4Error: Distance too short",
-        Psi4Error.MonomerCharge: "Psi4Error: Compound missing in monomer_charge.csv",
+        Psi4Error.MonomerCharge: "Psi4Error: Compound missing in alexandria.json",
         Psi4Error.InconsistentNumberOfAtoms: "Psi4Error: Inconsistent number of atoms",
         Psi4Error.Unknown: "Psi4Error: unknown"
     }
@@ -63,16 +65,34 @@ verbose              = False
 debug                = False
 hasPrintedIncomplete = False
 edimerMinDefault     = 1e8
+fileformat           = "sdf"
 class Psi4Files:
-    def __init__(self, molpropname:str, molnames:list, json:bool):
+    def __init__(self, compounds:str, act_mols:Molecules, molpropname:str, molnames:list, json:bool,
+                 logf=None):
+        '''The reference structures, from which the bonds are taken, are read from
+        the directory compounds. For a compound without reference structure there,
+        the bonds are determined from the coordinates of each calculation instead.'''
         self.status    = Psi4Error.OK
         self.nmols     = len(molnames)
         if self.nmols == 0:
             self.status = Psi4Error.NoMolnames
             return
         self.MD        = []
+        self.reference = []
         for i in range(self.nmols):
             self.MD.append(gmd.MoleculeDict())
+            # Fetch the charges
+            mymol = act_mols.find_mol(molnames[i])
+            if not mymol:
+                sys.exit("No information on %s in alexandria.json" % molnames[i])
+            # Read reference structure from sdf database
+            filename = os.path.join(compounds, f"{molnames[i]}.{fileformat}")
+            self.reference.append(os.path.exists(filename))
+            if self.reference[i]:
+                self.MD[i].read(molnames[i], filename, fileformat, mymol.charge)
+            elif logf:
+                logf.write("No reference structure %s, will determine the bonds in %s from the coordinates\n" %
+                           ( filename, molnames[i] ))
         self.edimerMin = edimerMinDefault
         # Create new molecule
         self.mp1       = molprops.Molprop(molpropname)
@@ -136,8 +156,8 @@ class Psi4Files:
             myexp.add_cv_entropy(mydict["Cv"], mytemp, myphase)
         
     def read(self, args,
-             molnames:list, monoq:dict, calc:str, mycomplex:str, filename:str,
-             Mols:Molecules, ahof,
+             molnames:list, act_mols:Molecules, calc:str, mycomplex:str, filename:str,
+             ahof,
              temperature:float, potential:list, logf)->Psi4Error:
         global hasPrintedIncomplete
         self.status = Psi4Error.OK
@@ -189,8 +209,9 @@ class Psi4Files:
         positive     = 1
         # TODO Fix charges!
         for j in range(self.nmols):
-            if molnames[j] in monoq:
-                mq = monoq[molnames[j]]["charge"]
+            mymol = act_mols.find_mol(molnames[j])
+            if mymol:
+                mq = mymol.charge
                 frag_charges.append(mq)
                 positive = positive*mq
                 sum_q_abs += abs(mq)
@@ -231,16 +252,20 @@ class Psi4Files:
                 myatoms.append(offset+j+1)
                 # These are atomic charges for use in heat of formation calcs
                 self.charges.append(0)
-            if (self.status == Psi4Error.OK and
-                not self.MD[k].from_coords_elements(molnames[k], elements[offset:], coords, frag_charges[k])):
-                logf.write("Cannot analyze coordinates using RDKit\n")
-                self.status = Psi4Error.Coordinates
+            if self.status == Psi4Error.OK:
+                if self.reference[k]:
+                    coordsOK = self.MD[k].update_coordinates(elements[offset:], coords, frag_charges[k])
+                else:
+                    coordsOK = self.MD[k].from_coords_elements(molnames[k], elements[offset:], coords, frag_charges[k])
+                if not coordsOK:
+                    logf.write("Cannot analyze coordinates for %s using RDKit\n" % molnames[k])
+                    self.status = Psi4Error.Coordinates
             if debug:
                 logf.write("1. There are %d atoms for %s k = %d\n" % ( len(self.MD[k].atoms), molnames[k], k ) )
             if self.status == Psi4Error.OK and not self.firstDone:
                 symmetry = 1
                 mult     = 1
-                mymol    = Mols.find_mol(molnames[k])
+                mymol    = act_mols.find_mol(molnames[k])
                 if mymol:
                     symmetry = mymol.symmetry_number
                     mult     = mymol.mult
@@ -376,6 +401,7 @@ class Psi4Files:
 
     def find_energy_minimum(self):
         # First extract the lowest energy for this complex
+        curdir = os.getcwd()
         for index in glob.glob("*"):
             if not os.path.isdir(index):
                 continue
@@ -389,7 +415,7 @@ class Psi4Files:
                     ener = mydict[ee][ie]
                     if ener < self.edimerMin:
                         self.edimerMin = ener;
-            os.chdir("..")
+            os.chdir(curdir)
 
 if __name__ == "__main__":
     # Do nothing
