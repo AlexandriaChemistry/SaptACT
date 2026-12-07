@@ -148,6 +148,48 @@ To check that a database and all the files in it are intact:
 ./results_db.py verify mydata.db
 ```
 
+### A data set in several databases
+A data set can be split over several databases, for instance one with the calculations that were
+distributed before and one with those that were added since. The commands that read (list, energies, sql,
+molprop, info, extract and verify) take any number of databases and treat them as one data set:
+```
+./results_db.py list base.db update1.db -system 'water#*'
+./results_db.py energies base.db update1.db -type dimer-scans -csv energies.csv
+```
+The order of the databases matters, the earliest comes first. If two databases have a calculation with
+the same method, basis set, type, system and index, the one in the later database is used.
+
+A manifest is a small JSON file that lists the databases of a data set in order, with the number of
+calculations, the size and the SHA-256 checksum of each. It can be given instead of the databases,
+which have to stay where they are relative to it:
+```
+./results_db.py manifest base.db update1.db -o mydata.json -desc "SAPT2+ energies of dimers"
+./results_db.py info mydata.json
+./results_db.py verify mydata.json
+```
+The last command checks each database, also against the manifest, which tells whether a copy of the
+data set is complete. To distribute more calculations later, make a new database with them and write
+the manifest again with that database added at the end. The databases that were distributed before
+need not change.
+
+A calculation in an earlier database that should not be used anymore can be listed as withdrawn in a
+later database, without changing the earlier one:
+```
+./results_db.py withdraw update1.db -in base.db -system water#ammonia -index 0261 -reason "wrong geometry"
+./results_db.py list mydata.json -withdrawn
+```
+When the databases are read as one data set that calculation is left out. With -undo it is taken off the
+list again.
+
+To join databases into a single new one:
+```
+./results_db.py merge alldata mydata.json
+./results_db.py merge alldata base.db update1.db
+```
+The new database has what the data set has: the later version of a calculation that is there twice, and
+no withdrawn calculations. The databases it is made from are not changed.
+
+### Requirements
 The script needs Python 3.14 or newer, or else the Python package *zstandard*
 (`conda install -c conda-forge zstandard`). See
 ```

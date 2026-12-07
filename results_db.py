@@ -8,6 +8,12 @@ calculations, the grid and the potential on it. The files are compressed
 with zstd. The energies are stored as numbers as well, such that they
 can be queried without unpacking anything.
 
+A data set may be split over several databases. The commands that read
+take any number of them, or a manifest that lists them, and treat them
+as one: a calculation in a later database replaces the one with the same
+key in an earlier database, and a later database may list calculations
+of earlier ones as withdrawn.
+
 The script never changes directory, and does not follow symbolic links
 below the directories it is given.'''
 
@@ -55,6 +61,18 @@ CREATE TABLE file   (id INTEGER PRIMARY KEY,
                      size INT NOT NULL, sha256 BLOB NOT NULL, data BLOB NOT NULL,
                      UNIQUE (calc_id, kind));
 '''
+# Calculations of earlier databases of a data set that are not to be
+# used anymore. Databases made before this table existed do not have it.
+withdrawn_schema = '''
+CREATE TABLE IF NOT EXISTS withdrawn
+                    (method TEXT NOT NULL, basis TEXT NOT NULL,
+                     calctype TEXT NOT NULL, system TEXT NOT NULL,
+                     idx TEXT NOT NULL, reason TEXT, added TEXT,
+                     PRIMARY KEY (method, basis, calctype, system, idx)) WITHOUT ROWID;
+'''
+calc_key         = [ "method", "basis", "calctype", "system", "idx" ]
+manifest_format  = "results_db manifest"
+manifest_version = 1
 
 class DBError(Exception):
     '''An error that is reported to the user without a traceback.'''
@@ -134,7 +152,7 @@ def create_db(name:str, desc:str="")->str:
         raise DBError("%s exists already, it is not overwritten" % path)
     con = sqlite3.connect(path, isolation_level=None)
     try:
-        con.executescript("BEGIN;" + schema + "COMMIT;")
+        con.executescript("BEGIN;" + schema + withdrawn_schema + "COMMIT;")
         con.execute("BEGIN")
         for key, value in [ ( "schema_version", str(schema_version) ),
                             ( "name", os.path.splitext(os.path.basename(path))[0] ),
@@ -147,19 +165,23 @@ def create_db(name:str, desc:str="")->str:
         con.close()
     return path
 
+def resolve_path(name:str)->str:
+    '''The existing file that is meant by the name of a database.'''
+    if os.path.isfile(name):
+        return name
+    if os.path.isfile(db_path(name)):
+        return db_path(name)
+    raise DBError("No such database %s" % name)
+
+def db_uri(path:str, readonly:bool)->str:
+    mode = "ro" if readonly else "rw"
+    return pathlib.Path(os.path.abspath(path)).as_uri() + "?mode=" + mode
+
 def open_db(path:str, readonly:bool=True):
     '''Open an existing database and check that it is one of ours.'''
-    if not os.path.isfile(path):
-        if os.path.isfile(db_path(path)):
-            path = db_path(path)
-        else:
-            raise DBError("No such database %s" % path)
+    path = resolve_path(path)
     try:
-        if readonly:
-            uri = pathlib.Path(os.path.abspath(path)).as_uri() + "?mode=ro"
-            con = sqlite3.connect(uri, uri=True, isolation_level=None)
-        else:
-            con = sqlite3.connect(path, isolation_level=None)
+        con = sqlite3.connect(db_uri(path, readonly), uri=True, isolation_level=None)
         con.execute("PRAGMA foreign_keys = ON")
         row = con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     except sqlite3.Error as err:
@@ -173,6 +195,11 @@ def open_db(path:str, readonly:bool=True):
 
 def get_meta(con)->dict:
     return { key: value for key, value in con.execute("SELECT key, value FROM meta") }
+
+def has_table(con, name:str, schema:str="main")->bool:
+    row = con.execute("SELECT count(*) FROM %s.sqlite_master WHERE type = 'table' AND name = ?" % schema,
+                      ( name, )).fetchone()
+    return row[0] > 0
 
 class Dictionaries:
     '''The dictionaries in a database, loaded when they are needed.'''
@@ -618,7 +645,7 @@ def read_selection_file(filename:str)->list:
 
 def selection_where(con, sel:dict):
     '''Turn a selection into the WHERE part of a query on the table
-    calc and its parameters. The selection may have lists under the keys
+    calc, or on the table withdrawn, and its parameters. The selection may have lists under the keys
     method, basis, type, system and index, and a list of systems from a
     selection file under systems. Wildcards (*, ? and [...]) are allowed
     in all but the last.'''
@@ -744,19 +771,383 @@ def remove_calcs(con, ids:list)->int:
     return nremoved
 
 # ----------------------------------------------------------------------
+# Several databases
+# ----------------------------------------------------------------------
+
+# What the commands that read see of a data set in several databases.
+# The files themselves stay in the databases.
+catalog_schema = '''
+CREATE TABLE calc   (id INTEGER PRIMARY KEY, method TEXT NOT NULL,
+                     basis TEXT NOT NULL, calctype TEXT NOT NULL,
+                     system TEXT NOT NULL, idx TEXT NOT NULL, jobtype TEXT,
+                     natom INT, added TEXT, db TEXT, db_no INT, db_id INT,
+                     UNIQUE (method, basis, calctype, system, idx));
+CREATE TABLE term   (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+CREATE TABLE energy (calc_id INT NOT NULL REFERENCES calc ON DELETE CASCADE,
+                     term_id INT NOT NULL REFERENCES term, value REAL,
+                     PRIMARY KEY (calc_id, term_id)) WITHOUT ROWID;
+CREATE TABLE file   (calc_id INT NOT NULL REFERENCES calc ON DELETE CASCADE,
+                     kind TEXT NOT NULL, name TEXT NOT NULL,
+                     size INT NOT NULL, sha256 BLOB NOT NULL,
+                     PRIMARY KEY (calc_id, kind)) WITHOUT ROWID;
+'''
+
+def is_database(path:str)->bool:
+    '''Whether the file is an SQLite database, from its first bytes.'''
+    try:
+        with open(path, "rb") as inf:
+            return inf.read(16) == b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+def read_manifest(path:str)->dict:
+    '''Read a manifest, the list of the databases of a data set.'''
+    try:
+        with open(path, "r", encoding="utf-8") as inf:
+            manifest = json.load(inf)
+    except (OSError, ValueError):
+        manifest = None
+    if ( not isinstance(manifest, dict) or manifest.get("format") != manifest_format or
+         not isinstance(manifest.get("databases"), list) ):
+        raise DBError("%s is neither a results database nor a manifest of databases" % path)
+    if not isinstance(manifest.get("version"), int) or manifest["version"] > manifest_version:
+        raise DBError("Manifest %s was made by a newer version of this script" % path)
+    return manifest
+
+def expand_databases(names:list, check:bool=True)->list:
+    '''The databases meant by names, each of which is a database or a
+    manifest, in the order given. Returns a dictionary for each with its
+    path and, for a database from a manifest, its entry there. Unless
+    check is off, a database must have the size its manifest gives.'''
+    found = []
+    for name in names:
+        path = resolve_path(name)
+        if is_database(path):
+            found.append({ "path": path, "entry": None, "manifest": None })
+            continue
+        manifest = read_manifest(path)
+        for entry in manifest["databases"]:
+            filename = entry.get("file") if isinstance(entry, dict) else None
+            if not isinstance(filename, str) or os.path.isabs(filename):
+                raise DBError("Manifest %s has an entry without the name of a file relative to it" % path)
+            dbfile = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)), filename))
+            if not os.path.isfile(dbfile):
+                raise DBError("Database %s, listed in manifest %s, is not there" % ( dbfile, path ))
+            size = entry.get("size")
+            if check and isinstance(size, int) and os.path.getsize(dbfile) != size:
+                raise DBError("Database %s has %d bytes, manifest %s says %d. Is the file complete? " %
+                              ( dbfile, os.path.getsize(dbfile), path, size ) +
+                              "If the database was changed on purpose, please write the manifest again.")
+            found.append({ "path": dbfile, "entry": entry, "manifest": path })
+    if len(found) == 0:
+        raise DBError("No databases in %s" % ", ".join(names))
+    seen = set()
+    for member in found:
+        real = os.path.realpath(member["path"])
+        if real in seen:
+            raise DBError("Database %s is given more than once" % member["path"])
+        seen.add(real)
+    return found
+
+def copy_database(con, path:str, catalog:bool=False, number:int=0, label:str="",
+                  energies:bool=True, files:bool=True)->dict:
+    '''Copy the calculations of the database in path into the database
+    of con, in one transaction. What the database of con has from earlier
+    ones gives way: the calculations that path lists as withdrawn are
+    removed, and so are those with the same key as a calculation of path.
+    With catalog, con is the catalog of a data set, that gets no content
+    of files, and number and label of the database are noted with each
+    calculation. Returns the number of calculations copied and of
+    calculations replaced and withdrawn.'''
+    keys    = ", ".join(calc_key)
+    same    = " AND ".join([ "c.%s = s.%s" % ( k, k ) for k in calc_key ])
+    summary = {}
+    con.execute("CREATE TEMP TABLE IF NOT EXISTS idmap (src_id INTEGER PRIMARY KEY, id INT NOT NULL)")
+    con.execute("CREATE TEMP TABLE IF NOT EXISTS dictmap (src_id INTEGER PRIMARY KEY, id INT NOT NULL)")
+    con.execute("ATTACH DATABASE ? AS src", ( db_uri(path, True), ))
+    try:
+        con.execute("BEGIN")
+        try:
+            summary["withdrew"] = 0
+            if has_table(con, "withdrawn", "src"):
+                cur = con.execute("DELETE FROM main.calc WHERE id IN (SELECT c.id FROM src.withdrawn s " +
+                                  "JOIN main.calc c ON " + same + ")")
+                summary["withdrew"] = cur.rowcount
+                if not catalog:
+                    con.execute("INSERT OR REPLACE INTO main.withdrawn (%s, reason, added) " % keys +
+                                "SELECT %s, reason, added FROM src.withdrawn" % keys)
+            cur = con.execute("DELETE FROM main.calc WHERE id IN (SELECT c.id FROM src.calc s " +
+                              "JOIN main.calc c ON " + same + ")")
+            summary["replaced"] = cur.rowcount
+            if catalog:
+                cur = con.execute("INSERT INTO main.calc (%s, jobtype, natom, added, db, db_no, db_id) " % keys +
+                                  "SELECT %s, jobtype, natom, added, ?, ?, id FROM src.calc ORDER BY id" % keys,
+                                  ( label, number ))
+            else:
+                cur = con.execute("INSERT INTO main.calc (%s, jobtype, natom, added) " % keys +
+                                  "SELECT %s, jobtype, natom, added FROM src.calc ORDER BY id" % keys)
+            summary["calcs"] = cur.rowcount
+            con.execute("DELETE FROM temp.idmap")
+            con.execute("INSERT INTO temp.idmap SELECT s.id, c.id FROM src.calc s JOIN main.calc c ON " + same)
+            if energies:
+                con.execute("INSERT OR IGNORE INTO main.term (name) SELECT name FROM src.term ORDER BY id")
+                con.execute("INSERT INTO main.energy (calc_id, term_id, value) SELECT m.id, t.id, e.value " +
+                            "FROM src.energy e JOIN temp.idmap m ON m.src_id = e.calc_id " +
+                            "JOIN src.term st ON st.id = e.term_id JOIN main.term t ON t.name = st.name")
+            if files and catalog:
+                con.execute("INSERT INTO main.file (calc_id, kind, name, size, sha256) " +
+                            "SELECT m.id, f.kind, f.name, f.size, f.sha256 " +
+                            "FROM src.file f JOIN temp.idmap m ON m.src_id = f.calc_id")
+            elif files:
+                # The files are copied as they are, with their dictionaries
+                con.execute("DELETE FROM temp.dictmap")
+                for dict_id, kind, created, nsample, data in con.execute(
+                        "SELECT id, kind, created, nsample, data FROM src.dict ORDER BY id").fetchall():
+                    row = con.execute("SELECT id FROM main.dict WHERE kind = ? AND data = ?", ( kind, data )).fetchone()
+                    if row is None:
+                        cur = con.execute("INSERT INTO main.dict (kind, created, nsample, data) VALUES (?, ?, ?, ?)",
+                                          ( kind, created, nsample, data ))
+                        row = ( cur.lastrowid, )
+                    con.execute("INSERT INTO temp.dictmap VALUES (?, ?)", ( dict_id, row[0] ))
+                con.execute("INSERT INTO main.file (calc_id, kind, name, dict_id, size, sha256, data) " +
+                            "SELECT m.id, f.kind, f.name, d.id, f.size, f.sha256, f.data " +
+                            "FROM src.file f JOIN temp.idmap m ON m.src_id = f.calc_id " +
+                            "LEFT JOIN temp.dictmap d ON d.src_id = f.dict_id ORDER BY f.id")
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+    finally:
+        con.execute("DETACH DATABASE src")
+    return summary
+
+class DataSet:
+    '''One or more databases that are read as one data set. names are
+    databases or manifests. For one database, con is that database. For
+    more, con is a catalog in memory with the tables calc, term, energy
+    and file, without the content of the files; energy and file are
+    filled on request only. The databases count in the order given: a
+    calculation in a later one replaces the one with the same key in an
+    earlier one, and the calculations a database lists as withdrawn are
+    left out of those of the databases before it.'''
+    def __init__(self, names:list=None, energies:bool=False, files:bool=False, con=None, name:str=""):
+        self.zs      = None
+        self.members = []
+        self.con     = con
+        self.owner   = con is None
+        if con is not None:
+            # An open database
+            self.members.append({ "path": name, "label": name, "con": con, "entry": None, "manifest": None })
+            return
+        try:
+            for member in expand_databases(names):
+                member["con"]   = open_db(member["path"])
+                member["label"] = os.path.basename(member["path"])
+                self.members.append(member)
+            labels = [ member["label"] for member in self.members ]
+            for member in self.members:
+                if labels.count(member["label"]) > 1:
+                    member["label"] = member["path"]
+            if len(self.members) == 1:
+                self.con = self.members[0]["con"]
+            else:
+                self.con = sqlite3.connect(":memory:", uri=True, isolation_level=None)
+                self.con.executescript("BEGIN;" + catalog_schema + "COMMIT;")
+                self.con.execute("PRAGMA foreign_keys = ON")
+                for number, member in enumerate(self.members):
+                    member.update(copy_database(self.con, member["path"], True, number, member["label"],
+                                                energies, files))
+        except BaseException:
+            self.close()
+            raise
+
+    def single(self)->bool:
+        return len(self.members) == 1
+
+    def label(self)->str:
+        return ", ".join([ member["label"] for member in self.members ])
+
+    def member(self, calc_id:int):
+        '''The database that has a calculation and its identifier there.'''
+        if self.single():
+            return self.members[0], calc_id
+        row = self.con.execute("SELECT db_no, db_id FROM calc WHERE id = ?", ( calc_id, )).fetchone()
+        if row is None:
+            raise DBError("No calculation %s in the data set" % str(calc_id))
+        return self.members[row[0]], row[1]
+
+    def read_file(self, calc_id:int, kind:str):
+        '''Name and content of a file of a calculation, see read_file.'''
+        member, member_id = self.member(calc_id)
+        if not "dicts" in member:
+            if self.zs is None:
+                self.zs = Zstd()
+            member["dicts"] = Dictionaries(member["con"], self.zs)
+        return read_file(member["con"], member["dicts"], member_id, kind)
+
+    def close(self):
+        if not self.owner:
+            return
+        for member in self.members:
+            if member.get("con") is not None:
+                if member["con"] is self.con:
+                    self.con = None
+                member["con"].close()
+                member["con"] = None
+        if self.con is not None:
+            self.con.close()
+            self.con = None
+
+def as_dataset(data, name:str="")->DataSet:
+    '''A data set for what is either one already or an open database.'''
+    if isinstance(data, DataSet):
+        return data
+    return DataSet(con=data, name=name)
+
+def merge_dbs(name:str, sources:list, desc:str="")->dict:
+    '''Make a new database with the calculations of the sources, which
+    are databases or manifests, in the order given: a calculation in a
+    later one replaces the one with the same key in an earlier one, and
+    the calculations a source lists as withdrawn are left out of those of
+    the sources before it. The lists of withdrawn calculations are kept.
+    The sources are not changed. Returns the path of the new database,
+    the number of calculations in it and what came from each source.'''
+    members = expand_databases(sources)
+    for member in members:
+        open_db(member["path"]).close()
+    path = create_db(name, desc)
+    try:
+        con = open_db(path, readonly=False)
+        try:
+            for member in members:
+                member.update(copy_database(con, member["path"]))
+            ncalc = con.execute("SELECT count(*) FROM calc").fetchone()[0]
+        finally:
+            con.close()
+    except BaseException:
+        # The new file is ours: do not leave half a database
+        for leftover in [ path, path + "-journal", path + "-wal", path + "-shm" ]:
+            if os.path.lexists(leftover):
+                os.remove(leftover)
+        raise
+    return { "path": path, "calcs": ncalc, "members": members }
+
+def file_sha256(path:str)->str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as inf:
+        while True:
+            block = inf.read(1 << 20)
+            if len(block) == 0:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+def count_withdrawn(con)->int:
+    if not has_table(con, "withdrawn"):
+        return 0
+    return con.execute("SELECT count(*) FROM withdrawn").fetchone()[0]
+
+def manifest_entry(path:str, topdir:str)->dict:
+    '''What a manifest in topdir says about a database.'''
+    con = open_db(path)
+    try:
+        meta  = get_meta(con)
+        ncalc = con.execute("SELECT count(*) FROM calc").fetchone()[0]
+        nwith = count_withdrawn(con)
+    finally:
+        con.close()
+    return { "file": os.path.relpath(os.path.abspath(path), topdir),
+             "name": meta.get("name", ""), "description": meta.get("description", ""),
+             "calculations": ncalc, "withdrawn": nwith,
+             "size": os.path.getsize(path), "sha256": file_sha256(path) }
+
+def write_manifest(output:str, names:list, desc:str="")->dict:
+    '''Write a manifest: a JSON file with the name, the number of
+    calculations, the size and the checksum of each database of a data
+    set, in the order in which they count. The files are given relative
+    to the manifest. An existing manifest is replaced, any other
+    existing file is not overwritten. Returns the manifest.'''
+    output = os.path.abspath(output)
+    if os.path.lexists(output):
+        if os.path.islink(output) or not os.path.isfile(output) or is_database(output):
+            raise DBError("%s exists and is not a manifest, it is not overwritten" % output)
+        try:
+            read_manifest(output)
+        except DBError:
+            raise DBError("%s exists and is not a manifest, it is not overwritten" % output)
+    members  = expand_databases(names, check=False)
+    manifest = { "format": manifest_format, "version": manifest_version,
+                 "created": now(), "description": desc,
+                 "databases": [ manifest_entry(member["path"], os.path.dirname(output)) for member in members ] }
+    fd, temp = tempfile.mkstemp(suffix=".json", prefix="manifest-", dir=os.path.dirname(output))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as outf:
+            json.dump(manifest, outf, indent=2)
+            outf.write("\n")
+        os.replace(temp, output)
+    except BaseException:
+        if os.path.exists(temp):
+            os.remove(temp)
+        raise
+    return manifest
+
+def withdrawn_calcs(con, sel:dict=None)->list:
+    '''The calculations a database lists as withdrawn, as tuples of
+    method, basis, calctype, system, index, reason and date.'''
+    if not has_table(con, "withdrawn"):
+        return []
+    where, params = selection_where(con, sel if sel else {})
+    return con.execute("SELECT method, basis, calctype, system, idx, reason, added FROM withdrawn" + where +
+                       " ORDER BY method, basis, calctype, system, idx", params).fetchall()
+
+def withdraw_calcs(con, keys:list, reason:str="")->int:
+    '''List calculations, given as tuples of method, basis, calctype,
+    system and index, as withdrawn in a database, in one transaction.
+    This says that the calculations with these keys in the databases
+    that come before this one in a data set are not to be used anymore.
+    Returns the number of keys that were not listed yet.'''
+    con.execute(withdrawn_schema)
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        before = count_withdrawn(con)
+        con.executemany("INSERT OR IGNORE INTO withdrawn (%s, reason, added) VALUES (?, ?, ?, ?, ?, ?, ?)" %
+                        ", ".join(calc_key), [ tuple(key[:5]) + ( reason, now() ) for key in keys ])
+        nadded = count_withdrawn(con) - before
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    return nadded
+
+def restore_calcs(con, keys:list)->int:
+    '''Take calculations off the list of withdrawn ones of a database,
+    in one transaction. Returns the number that were on it.'''
+    if not has_table(con, "withdrawn"):
+        return 0
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        before = count_withdrawn(con)
+        con.executemany("DELETE FROM withdrawn WHERE " + " AND ".join([ "%s = ?" % k for k in calc_key ]),
+                        [ tuple(key[:5]) for key in keys ])
+        nrestored = before - count_withdrawn(con)
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    return nrestored
+
+# ----------------------------------------------------------------------
 # Molprop files
 # ----------------------------------------------------------------------
 
 class DBSource:
-    '''Selected calculations at one level of theory in a database, in
+    '''Selected calculations at one level of theory in a data set, in
     the form that add_monomers and add_dimers of write_molprop.py take
     them. It is the counterpart of DirectorySource there.'''
-    def __init__(self, con, dicts:Dictionaries, name:str, method:str, basis:str, rows:list):
-        '''rows are calculations as select_calcs gives them, name is
-        used in messages.'''
-        self.con    = con
-        self.dicts  = dicts
-        self.name   = name
+    def __init__(self, data:DataSet, method:str, basis:str, rows:list):
+        '''rows are calculations as select_calcs gives them.'''
+        self.data   = data
+        self.con    = data.con
         self.method = method
         self.basis  = basis
         self.calcs  = {}
@@ -778,16 +1169,17 @@ class DBSource:
         return sorted(self.calcs.get(calctype, {}).get(system, {}).keys())
 
     def where(self, calctype:str, system:str, index:str)->str:
-        return "%s: %s-%s/%s/%s/%s" % ( self.name, self.method, self.basis, calctype, system, index )
+        member, member_id = self.data.member(self.calcs[calctype][system][index])
+        return "%s: %s-%s/%s/%s/%s" % ( member["label"], self.method, self.basis, calctype, system, index )
 
     def results(self, calctype:str, system:str, index:str):
-        name, content = read_file(self.con, self.dicts, self.calcs[calctype][system][index], "results")
+        name, content = self.data.read_file(self.calcs[calctype][system][index], "results")
         if content is None:
             return None
         return json.loads(content.decode("utf-8"))
 
     def interaction_energies(self, calctype:str, system:str)->list:
-        # Of all calculations of the complex in the database, like
+        # Of all calculations of the complex in the data set, like
         # write_molprop.py takes all of those in the directory
         return [ row[0] for row in self.con.execute(
             "SELECT value FROM energy JOIN term ON term.id = term_id JOIN calc ON calc.id = calc_id " +
@@ -797,15 +1189,17 @@ class DBSource:
     def potential(self, calctype:str, system:str, index:str)->list:
         from write_molprop import esp_points
         calc_id = self.calcs[calctype][system][index]
-        name, grid = read_file(self.con, self.dicts, calc_id, "grid")
-        name, esp  = read_file(self.con, self.dicts, calc_id, "esp")
+        name, grid = self.data.read_file(calc_id, "grid")
+        name, esp  = self.data.read_file(calc_id, "esp")
         if grid is None or esp is None:
             return []
         return esp_points(grid.decode("utf-8").splitlines(), esp.decode("utf-8").splitlines(), system)
 
-def write_molprop_file(con, name:str, sel:dict, output:str, logfn:str, options:dict)->dict:
+def write_molprop_file(data, name:str, sel:dict, output:str, logfn:str, options:dict)->dict:
     '''Write a molprop file for the selected calculations with the
-    code of write_molprop.py. The options are those of that script:
+    code of write_molprop.py. data is a data set with the energies, or
+    an open database with the name to use for it in messages. The
+    options are those of that script:
     compounds, deltaEmax, rmax, rmin, deltaHF, skipESP, reference,
     dimerselection and verbose. Returns the number of calculations and
     whether the file was processed by alexandria edit_mp.'''
@@ -815,15 +1209,15 @@ def write_molprop_file(con, name:str, sel:dict, output:str, logfn:str, options:d
         from mol_csv_api import Molecules
     except ImportError as err:
         raise DBError("Writing molprop files needs the Python modules of ACT-utilities and RDKit (%s)" % str(err))
-    rows = select_calcs(con, sel)
+    data = as_dataset(data, name)
+    rows = select_calcs(data.con, sel)
     if len(rows) == 0:
         raise DBError("No calculations match the selection")
-    dicts   = Dictionaries(con, Zstd())
     sources = []
     for row in rows:
         lot = ( row[1], row[2] )
         if not lot in [ ( m, b ) for m, b, source in sources ]:
-            sources.append(( lot[0], lot[1], DBSource(con, dicts, name, lot[0], lot[1], rows) ))
+            sources.append(( lot[0], lot[1], DBSource(data, lot[0], lot[1], rows) ))
     args = argparse.Namespace(method=None, basis=None, selection=None, json=False, forceMax=1,
                               dimerselection=options.get("dimerselection"),
                               compounds=os.path.abspath(options.get("compounds", "COMPOUNDS")),
@@ -853,25 +1247,25 @@ def write_molprop_file(con, name:str, sel:dict, output:str, logfn:str, options:d
 # Getting files out and checking
 # ----------------------------------------------------------------------
 
-def extract_calcs(con, sel:dict, outdir:str, esp:bool=False)->dict:
+def extract_calcs(data, sel:dict, outdir:str, esp:bool=False)->dict:
     '''Write the log file, the input script and results.json of the
-    selected calculations below outdir, in the directory layout of
+    selected calculations of a data set or open database below outdir, in the directory layout of
     run_calcs.py, and the ESP files as well if esp is set. Existing files
     are not overwritten. Returns the number of calculations and of files
     written and the list of files that exist already.'''
     outdir  = os.path.abspath(outdir)
-    dicts   = Dictionaries(con, Zstd())
+    data    = as_dataset(data)
     kinds   = [ "input", "log", "results" ]
     if esp:
         kinds += list(esp_files.keys())
     summary = { "calcs": 0, "files": 0, "existing": [] }
-    for row in select_calcs(con, sel):
+    for row in select_calcs(data.con, sel):
         calc_id, method, basis, calctype, system, index = row[:6]
         mydir = os.path.join(outdir, method + "-" + basis, calctype, system, index)
         os.makedirs(mydir, exist_ok=True)
         summary["calcs"] += 1
         for kind in kinds:
-            name, content = read_file(con, dicts, calc_id, kind)
+            name, content = data.read_file(calc_id, kind)
             if name is None:
                 continue
             # The name comes from a file, do not let it lead elsewhere
@@ -926,9 +1320,24 @@ def verify_db(con)->list:
                     problems.append("%s: the results cannot be interpreted" % label)
     return problems
 
+def verify_member(member:dict)->list:
+    '''Check a database of a data set as verify_db does and, if it comes
+    from a manifest, against what the manifest says about it. Returns a
+    list of problems.'''
+    problems = verify_db(member["con"])
+    entry    = member.get("entry")
+    if entry:
+        ncalc = member["con"].execute("SELECT count(*) FROM calc").fetchone()[0]
+        if "calculations" in entry and entry["calculations"] != ncalc:
+            problems.append("%d calculations, the manifest says %s" % ( ncalc, str(entry["calculations"]) ))
+        if "sha256" in entry and entry["sha256"] != file_sha256(member["path"]):
+            problems.append("The checksum of the file is not the one in the manifest")
+    return problems
+
 def db_info(con, path:str)->dict:
     '''Summary of the content of a database.'''
     info = { "meta": get_meta(con), "path": path, "size": os.path.getsize(path) }
+    info["nwithdrawn"] = count_withdrawn(con)
     info["ncalc"]  = con.execute("SELECT count(*) FROM calc").fetchone()[0]
     info["groups"] = con.execute("SELECT method, basis, calctype, count(DISTINCT system), count(*) FROM calc " +
                                  "GROUP BY method, basis, calctype ORDER BY method, basis, calctype").fetchall()
@@ -1016,14 +1425,26 @@ def cmd_add(args):
         print("Please check %s for the details" % args.log)
 
 def cmd_list(args):
-    con = open_db(args.database)
-    sel = get_selection(args)
-    if args.count:
-        print_table(count_calcs(con, sel), [ "method", "basis", "type", "system", "number" ])
-    else:
-        print_table([ row[1:8] for row in select_calcs(con, sel) ],
-                    [ "method", "basis", "type", "system", "index", "jobtype", "natom" ])
-    con.close()
+    data = DataSet(args.database)
+    try:
+        sel = get_selection(args)
+        if args.withdrawn:
+            # These lists are a property of each database
+            rows = []
+            for member in data.members:
+                rows += [ ( member["label"], ) + row[:6] for row in withdrawn_calcs(member["con"], sel) ]
+            print_table(rows, [ "database", "method", "basis", "type", "system", "index", "reason" ])
+        elif args.count:
+            print_table(count_calcs(data.con, sel), [ "method", "basis", "type", "system", "number" ])
+        elif data.single():
+            print_table([ row[1:8] for row in select_calcs(data.con, sel) ],
+                        [ "method", "basis", "type", "system", "index", "jobtype", "natom" ])
+        else:
+            where = { calc_id: db for calc_id, db in data.con.execute("SELECT id, db FROM calc") }
+            print_table([ row[1:8] + ( where[row[0]], ) for row in select_calcs(data.con, sel) ],
+                        [ "method", "basis", "type", "system", "index", "jobtype", "natom", "database" ])
+    finally:
+        data.close()
 
 def format_value(value)->str:
     if value is None:
@@ -1053,9 +1474,11 @@ def write_csv(filename:str, header:list, rows:list):
             writer.writerow(out)
 
 def cmd_energies(args):
-    con = open_db(args.database)
-    terms, rows = energy_table(con, get_selection(args), args.term)
-    con.close()
+    data = DataSet(args.database, energies=True)
+    try:
+        terms, rows = energy_table(data.con, get_selection(args), args.term)
+    finally:
+        data.close()
     header = [ "method", "basis", "type", "system", "index" ] + terms
     rows   = [ list(row[:5]) + row[5] for row in rows ]
     if args.csv:
@@ -1065,9 +1488,11 @@ def cmd_energies(args):
         print_table([ [ format_value(value) for value in row ] for row in rows ], header)
 
 def cmd_sql(args):
-    con = open_db(args.database)
-    header, rows = run_query(con, args.query)
-    con.close()
+    data = DataSet(args.database, energies=True, files=True)
+    try:
+        header, rows = run_query(data.con, args.query)
+    finally:
+        data.close()
     if args.csv:
         write_csv(args.csv, header, rows)
         print("Wrote %d rows to %s" % ( len(rows), args.csv ))
@@ -1084,23 +1509,10 @@ def cmd_remove(args):
         if len(calcs) == 0:
             print("No calculations match the selection, nothing is removed")
             return
-        count = {}
-        for row in calcs:
-            key = ( row[1], row[2], row[3] )
-            if not key in count:
-                count[key] = [ set(), 0 ]
-            count[key][0].add(row[4])
-            count[key][1] += 1
-        print_table([ key + ( len(count[key][0]), count[key][1] ) for key in sorted(count.keys()) ],
-                    [ "method", "basis", "type", "systems", "calculations" ])
-        if not args.yes:
-            try:
-                answer = input("Remove these %d calculations from %s? (yes/no) " % ( len(calcs), args.database ))
-            except EOFError:
-                answer = ""
-            if answer.strip().lower() != "yes":
-                print("Nothing is removed")
-                return
+        print_counts([ row[1:5] for row in calcs ])
+        if not args.yes and not confirm("Remove these %d calculations from %s?" % ( len(calcs), args.database )):
+            print("Nothing is removed")
+            return
         nremoved = remove_calcs(con, [ row[0] for row in calcs ])
         print("Removed %d calculations from %s" % ( nremoved, args.database ))
         if args.compact:
@@ -1110,23 +1522,54 @@ def cmd_remove(args):
         con.close()
 
 def cmd_molprop(args):
-    con = open_db(args.database)
+    data = DataSet(args.database, energies=True)
     try:
-        summary = write_molprop_file(con, args.database, get_selection(args), args.output, args.logfn,
+        summary = write_molprop_file(data, "", get_selection(args), args.output, args.logfn,
                                      { "compounds": args.compounds, "deltaEmax": args.deltaEmax,
                                        "rmax": args.rmax, "rmin": args.rmin, "deltaHF": args.deltaHF,
                                        "skipESP": args.skipESP, "reference": args.reference,
                                        "dimerselection": args.dimerselection, "verbose": args.verbose })
+        label = data.label()
     finally:
-        con.close()
-    print("Wrote %s from %d calculations in %s" % ( args.output, summary["calcs"], args.database ))
+        data.close()
+    print("Wrote %s from %d calculations in %s" % ( args.output, summary["calcs"], label ))
     print("Please check %s for more information" % args.logfn)
 
+def cmd_info_set(data:DataSet):
+    '''Summary of a data set in more than one database.'''
+    rows  = []
+    size  = 0
+    total = 0
+    for member in data.members:
+        info   = db_info(member["con"], member["path"])
+        size  += info["size"]
+        total += info["ncalc"]
+        rows.append(( member["label"], info["meta"].get("name", ""), info["ncalc"], megabyte(info["size"]),
+                      member["replaced"], member["withdrew"], info["nwithdrawn"] ))
+    ncalc  = data.con.execute("SELECT count(*) FROM calc").fetchone()[0]
+    groups = data.con.execute("SELECT method, basis, calctype, count(DISTINCT system), count(*) FROM calc " +
+                              "GROUP BY method, basis, calctype ORDER BY method, basis, calctype").fetchall()
+    print("Databases    %d" % len(data.members))
+    print("Size         %s" % megabyte(size))
+    print("Calculations %d" % ncalc)
+    if total != ncalc:
+        print("             %d calculations of earlier databases are replaced or withdrawn by later ones" %
+              ( total - ncalc ))
+    print()
+    print_table(rows, [ "database", "name", "calculations", "size", "replaces", "withdraws", "listed as withdrawn" ])
+    if len(groups) > 0:
+        print()
+        print_table(groups, [ "method", "basis", "type", "systems", "calculations" ])
+
 def cmd_info(args):
-    con  = open_db(args.database)
-    path = args.database if os.path.isfile(args.database) else db_path(args.database)
-    info = db_info(con, path)
-    con.close()
+    data = DataSet(args.database)
+    try:
+        if not data.single():
+            cmd_info_set(data)
+            return
+        info = db_info(data.con, data.members[0]["path"])
+    finally:
+        data.close()
     meta = info["meta"]
     print("Database     %s" % info["path"])
     print("Name         %s" % meta.get("name", ""))
@@ -1135,6 +1578,8 @@ def cmd_info(args):
     print("Size         %s" % megabyte(info["size"]))
     print("Calculations %d" % info["ncalc"])
     print("Energy terms %d" % info["nterm"])
+    if info["nwithdrawn"] > 0:
+        print("Withdrawn    %d calculations of earlier databases, see list -withdrawn" % info["nwithdrawn"])
     if len(info["groups"]) > 0:
         print()
         print_table(info["groups"], [ "method", "basis", "type", "systems", "calculations" ])
@@ -1149,9 +1594,11 @@ def cmd_info(args):
                     [ "dictionaries", "number", "size" ])
 
 def cmd_extract(args):
-    con = open_db(args.database)
-    summary = extract_calcs(con, get_selection(args), args.output, args.esp)
-    con.close()
+    data = DataSet(args.database)
+    try:
+        summary = extract_calcs(data, get_selection(args), args.output, args.esp)
+    finally:
+        data.close()
     print("Wrote %d files of %d calculations below %s" %
           ( summary["files"], summary["calcs"], os.path.abspath(args.output) ))
     if len(summary["existing"]) > 0:
@@ -1162,16 +1609,110 @@ def cmd_extract(args):
             print("  ...")
 
 def cmd_verify(args):
-    con = open_db(args.database)
-    problems = verify_db(con)
-    ncalc = con.execute("SELECT count(*) FROM calc").fetchone()[0]
-    nfile = con.execute("SELECT count(*) FROM file").fetchone()[0]
-    con.close()
-    if len(problems) > 0:
-        for problem in problems:
-            print(problem)
-        sys.exit("%s: %d problems" % ( args.database, len(problems) ))
-    print("%s is intact: %d calculations, %d files" % ( args.database, ncalc, nfile ))
+    # Each database is checked on its own
+    failed  = []
+    members = expand_databases(args.database, check=False)
+    for member in members:
+        member["con"] = open_db(member["path"])
+        try:
+            problems = verify_member(member)
+            ncalc = member["con"].execute("SELECT count(*) FROM calc").fetchone()[0]
+            nfile = member["con"].execute("SELECT count(*) FROM file").fetchone()[0]
+        finally:
+            member["con"].close()
+        if len(problems) > 0:
+            for problem in problems:
+                print(problem)
+            print("%s: %d problems" % ( member["path"], len(problems) ))
+            failed.append(member["path"])
+        else:
+            print("%s is intact: %d calculations, %d files" % ( member["path"], ncalc, nfile ))
+    if len(failed) > 0:
+        sys.exit("Problems in %s" % ", ".join(failed))
+
+def confirm(question:str)->bool:
+    try:
+        answer = input(question + " (yes/no) ")
+    except EOFError:
+        answer = ""
+    return answer.strip().lower() == "yes"
+
+def print_counts(keys:list):
+    '''Table of the number of systems and calculations per level of
+    theory and type, for tuples that start with method, basis, type and
+    system.'''
+    count = {}
+    for row in keys:
+        key = ( row[0], row[1], row[2] )
+        if not key in count:
+            count[key] = [ set(), 0 ]
+        count[key][0].add(row[3])
+        count[key][1] += 1
+    print_table([ key + ( len(count[key][0]), count[key][1] ) for key in sorted(count.keys()) ],
+                [ "method", "basis", "type", "systems", "calculations" ])
+
+def cmd_merge(args):
+    summary = merge_dbs(args.database, args.source, args.desc)
+    print_table([ ( member["path"], member["calcs"], member["replaced"], member["withdrew"] )
+                  for member in summary["members"] ],
+                [ "database", "calculations", "replaces", "withdraws" ])
+    print("Created the database %s with %d calculations" % ( summary["path"], summary["calcs"] ))
+
+def cmd_manifest(args):
+    manifest = write_manifest(args.output, args.database, args.desc)
+    print_table([ ( entry["file"], entry["name"], entry["calculations"], entry["withdrawn"], megabyte(entry["size"]) )
+                  for entry in manifest["databases"] ],
+                [ "database", "name", "calculations", "listed as withdrawn", "size" ])
+    print("Wrote the manifest %s for %d databases" % ( args.output, len(manifest["databases"]) ))
+
+def cmd_withdraw(args):
+    sel = get_selection(args)
+    if not any([ sel[key] is not None for key in sel ]):
+        raise DBError("Please select what to withdraw, with -method, -basis, -type, -system, -index or -sel.")
+    path = resolve_path(args.database)
+    if args.undo:
+        con = open_db(path, readonly=False)
+        try:
+            keys = withdrawn_calcs(con, sel)
+            if len(keys) == 0:
+                print("No withdrawn calculations in %s match the selection, nothing is changed" % path)
+                return
+            print_counts(keys)
+            if not args.yes and not confirm("Take these %d calculations off the list of withdrawn calculations of %s?" %
+                                            ( len(keys), path )):
+                print("Nothing is changed")
+                return
+            print("Took %d calculations off the list of withdrawn calculations of %s" %
+                  ( restore_calcs(con, keys), path ))
+        finally:
+            con.close()
+        return
+    if not args.earlier:
+        raise DBError("Please give the earlier database(s) that have the calculations to withdraw with -in")
+    for member in expand_databases(args.earlier):
+        if os.path.realpath(member["path"]) == os.path.realpath(path):
+            raise DBError("%s cannot withdraw its own calculations, use the command remove for that" % path)
+    data = DataSet(args.earlier)
+    try:
+        keys = [ row[1:6] for row in select_calcs(data.con, sel) ]
+        label = data.label()
+    finally:
+        data.close()
+    if len(keys) == 0:
+        print("No calculations in %s match the selection, nothing is withdrawn" % label)
+        return
+    print_counts(keys)
+    if not args.yes and not confirm("List these %d calculations of %s as withdrawn in %s?" % ( len(keys), label, path )):
+        print("Nothing is withdrawn")
+        return
+    con = open_db(path, readonly=False)
+    try:
+        nadded = withdraw_calcs(con, keys, args.reason)
+    finally:
+        con.close()
+    print("Listed %d calculations as withdrawn in %s" % ( nadded, path ))
+    if nadded < len(keys):
+        print("%d were listed already" % ( len(keys) - nadded ))
 
 def add_selection_args(parser):
     parser.add_argument("-method", "--method", nargs="+", help="Select these QM method(s)", type=str, default=None)
@@ -1210,22 +1751,23 @@ def parse_args():
     p.set_defaults(func=cmd_add)
 
     p = sub.add_parser("list", help="List calculations")
-    p.add_argument("database", metavar="DATABASE", help="The database")
+    p.add_argument("database", metavar="DATABASE", nargs="+", help="The database, or several databases or a manifest of them to read as one data set")
     add_selection_args(p)
     p.add_argument("-count", "--count", help="Print the number of calculations per system", action="store_true")
+    p.add_argument("-withdrawn", "--withdrawn", help="Print the calculations of earlier databases that each database lists as withdrawn instead", action="store_true")
     p.set_defaults(func=cmd_list)
 
     p = sub.add_parser("energies", help="Table of energies of calculations",
                        description="Print the energies of the selected calculations, one line per calculation and one column per energy term. They are as in %s: Hartree in Psi4 calculations." % results_json)
-    p.add_argument("database", metavar="DATABASE", help="The database")
+    p.add_argument("database", metavar="DATABASE", nargs="+", help="The database, or several databases or a manifest of them to read as one data set")
     add_selection_args(p)
     p.add_argument("-term", "--term", nargs="+", help="Energy term(s) to print, e.g. InteractionEnergy, in this order. Wildcards are allowed if you quote them. Default all terms.", type=str, default=None)
     p.add_argument("-csv", "--csv", help="Write the table to this file in csv format instead of to the screen", type=str, default=None)
     p.set_defaults(func=cmd_energies)
 
     p = sub.add_parser("sql", help="Run an SQL query that reads from the database",
-                       description="Run one SQL SELECT statement on the database. The tables are calc (id, method, basis, calctype, system, idx, jobtype, natom, added), energy (calc_id, term_id, value), term (id, name), file (calc_id, kind, name, size, ...), dict and meta. Statements that change anything are refused.")
-    p.add_argument("database", metavar="DATABASE", help="The database")
+                       description="Run one SQL SELECT statement on the database. The tables are calc (id, method, basis, calctype, system, idx, jobtype, natom, added), energy (calc_id, term_id, value), term (id, name), file (calc_id, kind, name, size, ...), dict and meta. Statements that change anything are refused. With more than one database the query sees the tables calc, energy, term and file of the whole data set, and calc has a column db with the file name of the database of each calculation.")
+    p.add_argument("database", metavar="DATABASE", nargs="+", help="The database, or several databases or a manifest of them to read as one data set")
     p.add_argument("query", metavar="QUERY", help="The query, in quotes")
     p.add_argument("-csv", "--csv", help="Write the result to this file in csv format instead of to the screen", type=str, default=None)
     p.set_defaults(func=cmd_sql)
@@ -1240,7 +1782,7 @@ def parse_args():
 
     p = sub.add_parser("molprop", help="Write a molprop file for ACT",
                        description="Write an ACT molprop file for the selected calculations, like write_molprop.py does for directories with %s files, and with the same options. Several levels of theory may be selected at once." % results_json)
-    p.add_argument("database", metavar="DATABASE", help="The database")
+    p.add_argument("database", metavar="DATABASE", nargs="+", help="The database, or several databases or a manifest of them to read as one data set")
     add_selection_args(p)
     defname = "molprop.xml"
     p.add_argument("-o", "--output", help="Name of the output molprop file, default "+defname, type=str, default=defname)
@@ -1263,20 +1805,46 @@ def parse_args():
     p.set_defaults(func=cmd_molprop)
 
     p = sub.add_parser("info", help="Summary of the content of a database")
-    p.add_argument("database", metavar="DATABASE", help="The database")
+    p.add_argument("database", metavar="DATABASE", nargs="+", help="The database, or several databases or a manifest of them to read as one data set")
     p.set_defaults(func=cmd_info)
 
     p = sub.add_parser("extract", help="Write the files of calculations to a directory",
                        description="Write the log file, the input script and %s of the selected calculations in the directory layout of run_calcs.py. Existing files are not overwritten." % results_json)
-    p.add_argument("database", metavar="DATABASE", help="The database")
+    p.add_argument("database", metavar="DATABASE", nargs="+", help="The database, or several databases or a manifest of them to read as one data set")
     add_selection_args(p)
     p.add_argument("-o", "--output", help="Directory to write to", type=str, required=True)
     p.add_argument("-esp", "--esp", help="Write the files %s of ESP calculations as well" % " and ".join(esp_files.values()), action="store_true")
     p.set_defaults(func=cmd_extract)
 
-    p = sub.add_parser("verify", help="Check that a database and all files in it are intact")
-    p.add_argument("database", metavar="DATABASE", help="The database")
+    p = sub.add_parser("verify", help="Check that a database and all files in it are intact",
+                       description="Check each database and all the files in it. For the databases of a manifest the number of calculations and the checksum are compared to the manifest as well.")
+    p.add_argument("database", metavar="DATABASE", nargs="+", help="The database, or several databases or a manifest of them to read as one data set")
     p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("merge", help="Make a new database from several databases",
+                       description="Make the new database NAME with the calculations of the given databases, which are not changed. The order matters: a calculation in a later database replaces the one with the same key (method, basis set, type, system and index) in an earlier database, and the calculations that a database lists as withdrawn are left out of those of the databases before it.")
+    p.add_argument("database", metavar="NAME", help="Name of the new database. The extension .db is added if there is none. An existing file is not overwritten.")
+    p.add_argument("source", metavar="DATABASE", nargs="+", help="The databases to merge, or a manifest of them, the earliest first")
+    p.add_argument("-desc", "--desc", help="Description of the content", type=str, default="")
+    p.set_defaults(func=cmd_merge)
+
+    p = sub.add_parser("manifest", help="Write the list of the databases of a data set",
+                       description="Write a manifest: a JSON file with the name, the number of calculations, the size and the SHA-256 checksum of each of the databases, in the order given, which is the order in which they count. The commands that read take the manifest instead of the databases, that have to stay where they are relative to it. An existing manifest is replaced.")
+    p.add_argument("database", metavar="DATABASE", nargs="+", help="The databases, the earliest first. A manifest stands for the databases in it.")
+    defman = "manifest.json"
+    p.add_argument("-o", "--output", help="Name of the manifest, default "+defman, type=str, default=defman)
+    p.add_argument("-desc", "--desc", help="Description of the data set", type=str, default="")
+    p.set_defaults(func=cmd_manifest)
+
+    p = sub.add_parser("withdraw", help="List calculations of earlier databases as withdrawn",
+                       description="For a data set in several databases: note in DATABASE that the selected calculations of the earlier databases given with -in are not to be used anymore. The earlier databases are not changed. When the databases are read as one data set, with DATABASE after the earlier ones, the withdrawn calculations are left out. To remove calculations from a database itself use the command remove.")
+    p.add_argument("database", metavar="DATABASE", help="The database that gets the list")
+    p.add_argument("-in", "--in", dest="earlier", metavar="EARLIER", nargs="+", help="The earlier database(s) or manifest in which the calculations are", type=str, default=None)
+    add_selection_args(p)
+    p.add_argument("-reason", "--reason", help="Why the calculations are withdrawn", type=str, default="")
+    p.add_argument("-undo", "--undo", help="Take the selected calculations off the list of DATABASE instead", action="store_true")
+    p.add_argument("-yes", "--yes", help="Do not ask for confirmation", action="store_true")
+    p.set_defaults(func=cmd_withdraw)
 
     return parser.parse_args()
 
