@@ -1,0 +1,71 @@
+{
+    "Cv": {
+        "Cv": 25.145,
+        "Cvelec": 0.0,
+        "Cvrot": 12.472,
+        "Cvtrans": 12.472,
+        "Cvvib": 0.201,
+        "unit": "J/mol K"
+    },
+    "energies": {
+        "ZPVE": 0.02150621,
+        "energy": -76.34409167,
+        "unit": "Hartree"
+    },
+    "entropy": {
+        "S0": 188.588,
+        "Selec": 0.0,
+        "Srot": 43.758,
+        "Strans": 144.801,
+        "Svib": 0.029,
+        "unit": "J/mol K"
+    },
+    "frequencies": [
+        1624.5371,
+        3847.5991,
+        3968.0002
+    ],
+    "index": "0000",
+    "intensities": [
+        92.2291,
+        14.1562,
+        80.6536
+    ],
+    "jobtype": "Opt",
+    "logFile": "0000.log.gz",
+    "method": "MP2-aug-cc-pvtz",
+    "mols": [
+        {
+            "atoms": [
+                {
+                    "coords": [
+                        0.0,
+                        0.0,
+                        0.065914802795
+                    ],
+                    "elem": "O"
+                },
+                {
+                    "coords": [
+                        -0.0,
+                        0.756619924265,
+                        -0.523057876692
+                    ],
+                    "elem": "H"
+                },
+                {
+                    "coords": [
+                        0.0,
+                        -0.756619924265,
+                        -0.523057876692
+                    ],
+                    "elem": "H"
+                }
+            ],
+            "charge": 0,
+            "compound": "water",
+            "mult": 1
+        }
+    ],
+    "system": "water"
+}

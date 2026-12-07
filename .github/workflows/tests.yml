@@ -1,0 +1,54 @@
+name: SaptACT tests
+run-name: ${{ github.actor }} tests SaptACT
+on:
+  push:
+  pull_request:
+jobs:
+  # The reader of Psi4 log files and the results database with zstd from
+  # the standard library of Python. Without ACT-utilities, hence the test
+  # that takes the compounds from alexandria.json is skipped here.
+  python:
+    runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+    steps:
+      - name: Check out SaptACT
+        uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install pytest
+        run: python -m pip install pytest
+      - name: Run the tests
+        run: python -m pytest tests -v -rs
+  # The same with ACT-utilities installed the way the README describes,
+  # and with zstd from the zstandard package, which Python versions before
+  # 3.14 need.
+  conda:
+    runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+    steps:
+      - name: Check out SaptACT
+        uses: actions/checkout@v6
+      - uses: conda-incubator/setup-miniconda@v4
+        with:
+          auto-update-conda: true
+          channels: conda-forge
+          conda-remove-defaults: "true"
+          python-version: "3.12"
+      - name: Install ACT-utilities and the dependencies
+        shell: bash -el {0}
+        run: |
+          conda install -c alexandriachemistry -c conda-forge act-utilities zstandard pytest
+          conda list
+      - name: Run the tests
+        shell: bash -el {0}
+        run: |
+          set -o pipefail
+          python -m pytest tests -v -rs | tee pytest.log
+          # All tests must run here, not be skipped
+          if grep -q "SKIPPED" pytest.log; then
+            echo "::error::Tests were skipped"
+            exit 1
+          fi

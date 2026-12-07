@@ -1,0 +1,671 @@
+'''Tests of results_db.py and of the reader of Psi4 log files in
+generate_json.py. Run them with
+
+    pytest tests
+
+The tests work on copies, in a temporary directory, of the calculations
+in tests/data. Those are real Psi4 calculations, in which the paths of
+the basis set files were replaced by /home/user. The results.json files
+next to them are the reference for the reader.'''
+
+import gzip, json, os, shutil, sqlite3, subprocess, sys
+import pytest
+
+here = os.path.dirname(os.path.abspath(__file__))
+top  = os.path.dirname(here)
+sys.path.insert(0, top)
+import generate_json as gj
+import results_db as rdb
+
+data  = os.path.join(here, "data")
+# What alexandria.json has for the compounds in the test calculations
+monoq = { "water":    { "charge": 0, "mult": 1, "natom": 3 },
+          "methanol": { "charge": 0, "mult": 1, "natom": 6 },
+          "helium":   { "charge": 0, "mult": 1, "natom": 1 },
+          "neon":     { "charge": 0, "mult": 1, "natom": 1 } }
+lots  = [ ( "HF", "aug-cc-pvtz" ), ( "MP2", "aug-cc-pvtz" ),
+          ( "sapt2+", "aug-cc-pvdz" ), ( "sapt2+(ccd)dmp2", "aug-cc-pvtz" ) ]
+ncalc = 7
+sapt  = os.path.join("sapt2+-aug-cc-pvdz", "dimer-scans", "methanol#water")
+
+def calc_dirs(tree:str)->list:
+    '''( directory relative to tree, method-basis, calc, system, index )
+    for all calculations below tree.'''
+    found = []
+    for lot in sorted(os.listdir(tree)):
+        for calctype in sorted(os.listdir(os.path.join(tree, lot))):
+            for system in sorted(os.listdir(os.path.join(tree, lot, calctype))):
+                for index in sorted(os.listdir(os.path.join(tree, lot, calctype, system))):
+                    found.append(( os.path.join(lot, calctype, system, index), lot,
+                                   calctype.split("-")[1], system, index ))
+    return found
+
+def snapshot(tree:str)->dict:
+    '''The content of all files below tree.'''
+    files = {}
+    for dp, dn, fn in os.walk(tree):
+        for f in fn:
+            path = os.path.join(dp, f)
+            with open(path, "rb") as inf:
+                files[os.path.relpath(path, tree)] = inf.read()
+    return files
+
+def read_bytes(path:str)->bytes:
+    with open(path, "rb") as inf:
+        return inf.read()
+
+def reference(reldir:str)->dict:
+    with open(os.path.join(data, reldir, "results.json"), "r") as inf:
+        return json.load(inf)
+
+def copy_calc(tree:str, reldir:str, newindex:str)->str:
+    '''Copy a calculation to a new index in the same system.'''
+    olddir   = os.path.join(tree, reldir)
+    oldindex = os.path.basename(reldir)
+    newdir   = os.path.join(os.path.dirname(olddir), newindex)
+    os.makedirs(newdir)
+    for f in os.listdir(olddir):
+        shutil.copyfile(os.path.join(olddir, f),
+                        os.path.join(newdir, f.replace(oldindex, newindex)))
+    return newdir
+
+def add_all(path:str, tree:str, **kwargs)->dict:
+    '''Add all the levels of theory below tree to the database.'''
+    total = { "added": 0, "present": 0, "json": 0, "skipped": [], "notes": [] }
+    con   = rdb.open_db(path, readonly=False)
+    try:
+        for method, basis in lots:
+            summary = rdb.add_calcs(con, tree, method, basis, monoq=monoq, **kwargs)
+            for key in total:
+                total[key] += summary[key]
+    finally:
+        con.close()
+    return total
+
+@pytest.fixture
+def tree(tmp_path):
+    '''A copy of the test calculations without the results.json files.'''
+    dst = str(tmp_path / "calcs")
+    shutil.copytree(data, dst)
+    for reldir, lot, calc, system, index in calc_dirs(dst):
+        os.remove(os.path.join(dst, reldir, "results.json"))
+    return dst
+
+@pytest.fixture
+def db(tmp_path):
+    '''An empty database.'''
+    return rdb.create_db(str(tmp_path / "test"))
+
+# ----------------------------------------------------------------------
+# The reader
+# ----------------------------------------------------------------------
+
+def test_reader_gives_reference_results(tree):
+    cwd    = os.getcwd()
+    before = snapshot(tree)
+    found  = calc_dirs(tree)
+    assert len(found) == ncalc
+    for reldir, lot, calc, system, index in found:
+        logfile = os.path.join(tree, reldir, index + ".log.gz")
+        results, msgs = gj.read_psi4_log(logfile, lot, calc, system.split("#"),
+                                         monoq, index, system)
+        assert results == reference(reldir), reldir
+        assert gj.json_text(results).encode() == read_bytes(os.path.join(data, reldir, "results.json"))
+    # The reader leaves everything as it was
+    assert os.getcwd() == cwd
+    assert snapshot(tree) == before
+
+def test_reader_rejects_what_is_not_correct(tree):
+    reldir  = os.path.join(sapt, "0201")
+    logfile = os.path.join(tree, reldir, "0201.log.gz")
+    lines   = gj.read_log_lines(logfile)
+    comps   = [ "methanol", "water" ]
+    # Half a log file
+    results, msgs = gj.read_psi4_log(logfile, "sapt2+-aug-cc-pvdz", "scans", comps, monoq,
+                                     "0201", "methanol#water", lines=lines[:len(lines)//2])
+    assert results is None and len(msgs) > 0
+    # A compound that is not known
+    results, msgs = gj.read_psi4_log(logfile, "sapt2+-aug-cc-pvdz", "scans", [ "methanol", "nonsense" ],
+                                     monoq, "0201", "methanol#nonsense")
+    assert results is None and "nonsense" in msgs[0]
+    # Compounds with another number of atoms than in the log file
+    results, msgs = gj.read_psi4_log(logfile, "sapt2+-aug-cc-pvdz", "scans", [ "water", "water" ],
+                                     monoq, "0201", "water#water")
+    assert results is None
+    # An unknown SAPT level, and no file at all
+    results, msgs = gj.read_psi4_log(logfile, "sapt9-aug-cc-pvdz", "scans", comps, monoq,
+                                     "0201", "methanol#water")
+    assert results is None
+    results, msgs = gj.read_psi4_log(os.path.join(tree, "none.log"), "MP2-aug-cc-pvtz", "sp",
+                                     [ "water" ], monoq, "none", "water")
+    assert results is None
+
+def test_sapt_level_for_any_basis_set(tree):
+    logfile = os.path.join(tree, sapt, "0201", "0201.log.gz")
+    results, msgs = gj.read_psi4_log(logfile, "sapt2+-aug-cc-pvtz", "scans", [ "methanol", "water" ],
+                                     monoq, "0201", "methanol#water")
+    assert results is not None
+    assert results["energies"] == reference(os.path.join(sapt, "0201"))["energies"]
+
+def test_generate_json_writes_results(tree):
+    cwd = os.getcwd()
+    for reldir, lot, calc, system, index in calc_dirs(tree):
+        workdir = os.path.join(tree, reldir)
+        gj.do_one(workdir, lot, calc, system.split("#"), monoq, index, system, False, False, False)
+        assert read_bytes(os.path.join(workdir, "results.json")) == read_bytes(os.path.join(data, reldir, "results.json"))
+        # The log file is not touched, and a correct file is left alone
+        assert os.path.exists(os.path.join(workdir, index + ".log.gz"))
+        gj.do_one(workdir, lot, calc, system.split("#"), monoq, index, system, False, False, False)
+        assert not os.path.exists(os.path.join(workdir, "results.json.bak"))
+    assert os.getcwd() == cwd
+
+# ----------------------------------------------------------------------
+# create
+# ----------------------------------------------------------------------
+
+def test_create(tmp_path):
+    path = rdb.create_db(str(tmp_path / "mydata"), "A test")
+    assert path == str(tmp_path / "mydata.db")
+    assert os.path.isfile(path)
+    con = rdb.open_db(path)
+    meta = rdb.get_meta(con)
+    con.close()
+    assert meta["name"] == "mydata" and meta["description"] == "A test"
+    # No file is overwritten
+    with pytest.raises(rdb.DBError):
+        rdb.create_db(str(tmp_path / "mydata"))
+    with pytest.raises(rdb.DBError):
+        rdb.create_db(path)
+    other = str(tmp_path / "notes.txt")
+    with open(other, "w") as outf:
+        outf.write("precious\n")
+    with pytest.raises(rdb.DBError):
+        rdb.create_db(other)
+    assert read_bytes(other) == b"precious\n"
+    # A name with an extension is kept
+    assert rdb.create_db(str(tmp_path / "other.sqlite")) == str(tmp_path / "other.sqlite")
+
+def test_open_refuses_other_files(tmp_path):
+    with pytest.raises(rdb.DBError):
+        rdb.open_db(str(tmp_path / "missing.db"))
+    other = str(tmp_path / "notes.db")
+    with open(other, "w") as outf:
+        outf.write("this is not a database\n")
+    with pytest.raises(rdb.DBError):
+        rdb.open_db(other)
+    empty = str(tmp_path / "empty.db")
+    sqlite3.connect(empty).close()
+    with pytest.raises(rdb.DBError):
+        rdb.open_db(empty)
+
+# ----------------------------------------------------------------------
+# add
+# ----------------------------------------------------------------------
+
+def test_add(tree, db):
+    cwd     = os.getcwd()
+    before  = snapshot(tree)
+    summary = add_all(db, tree)
+    assert summary["added"] == ncalc and summary["present"] == 0
+    assert summary["skipped"] == [] and summary["notes"] == []
+    # Nothing changes on disk
+    assert snapshot(tree) == before and os.getcwd() == cwd
+
+    con   = rdb.open_db(db)
+    dicts = rdb.Dictionaries(con, rdb.Zstd())
+    rows  = rdb.select_calcs(con, {})
+    assert len(rows) == ncalc
+    for calc_id, method, basis, calctype, system, index, jobtype, natom, added in rows:
+        reldir = os.path.join(method + "-" + basis, calctype, system, index)
+        ref    = reference(reldir)
+        # The results are those of generate_json.py
+        name, content = rdb.read_file(con, dicts, calc_id, "results")
+        assert name == "results.json"
+        assert content == read_bytes(os.path.join(data, reldir, "results.json"))
+        assert jobtype == ref["jobtype"]
+        assert natom == sum([ len(mol["atoms"]) for mol in ref["mols"] ])
+        # The energies can be queried
+        energies = dict(con.execute("SELECT term.name, energy.value FROM energy JOIN term ON term.id = energy.term_id WHERE calc_id = ?", ( calc_id, )))
+        assert energies == { key: value for key, value in ref["energies"].items() if key != "unit" }
+        # Log and input are stored as they are
+        name, content = rdb.read_file(con, dicts, calc_id, "log")
+        assert name == index + ".log.gz"
+        assert content == gzip.decompress(before[os.path.join(reldir, name)])
+        name, content = rdb.read_file(con, dicts, calc_id, "input")
+        assert content == before[os.path.join(reldir, index + ".py")]
+        for kind, fname in rdb.esp_files.items():
+            name, content = rdb.read_file(con, dicts, calc_id, kind)
+            if calctype == "monomer-esp":
+                assert content == before[os.path.join(reldir, fname)]
+            else:
+                assert name is None
+    value = con.execute("SELECT value FROM energy JOIN term ON term.id = term_id JOIN calc ON calc.id = calc_id WHERE term.name = 'InteractionEnergy' AND system = 'helium#neon'").fetchone()[0]
+    assert value == reference(os.path.join("sapt2+(ccd)dmp2-aug-cc-pvtz", "dimer-scans", "helium#neon", "0200"))["energies"]["InteractionEnergy"]
+    # Too few files to train a dictionary on
+    assert con.execute("SELECT count(*) FROM dict").fetchone()[0] == 0
+    assert rdb.verify_db(con) == []
+    con.close()
+
+def test_add_twice(tree, db):
+    add_all(db, tree)
+    size    = os.path.getsize(db)
+    summary = add_all(db, tree)
+    assert summary["added"] == 0 and summary["present"] == ncalc
+    con = rdb.open_db(db)
+    assert len(rdb.select_calcs(con, {})) == ncalc
+    assert con.execute("SELECT count(*) FROM file").fetchone()[0] == 3*ncalc + 2
+    con.close()
+    assert os.path.getsize(db) == size
+    # A new calculation is added to the ones that are there
+    copy_calc(tree, os.path.join(sapt, "0201"), "0301")
+    summary = add_all(db, tree)
+    assert summary["added"] == 1 and summary["present"] == ncalc
+
+def test_add_skips_what_is_not_correct(tree, db):
+    # Half a log file
+    logfile = os.path.join(tree, sapt, "0201", "0201.log.gz")
+    content = gzip.decompress(read_bytes(logfile))
+    with open(logfile, "wb") as outf:
+        outf.write(gzip.compress(content[:len(content)//2]))
+    # A log file that is not a gzip file
+    with open(os.path.join(tree, sapt, "0202", "0202.log.gz"), "wb") as outf:
+        outf.write(b"this is not gzip")
+    # Both kinds of log file
+    with open(os.path.join(tree, sapt, "0203", "0203.log"), "wb") as outf:
+        outf.write(content)
+    # No log file
+    os.makedirs(os.path.join(tree, sapt, "0204"))
+    shutil.copyfile(os.path.join(tree, sapt, "0203", "0203.py"), os.path.join(tree, sapt, "0204", "0204.py"))
+    # A compound that is not known, and a type of calculation without reader
+    shutil.copytree(os.path.join(tree, sapt), os.path.join(tree, "sapt2+-aug-cc-pvdz", "dimer-scans", "methanol#nonsense"))
+    shutil.copytree(os.path.join(tree, "MP2-aug-cc-pvtz", "monomer-sp"), os.path.join(tree, "MP2-aug-cc-pvtz", "monomer-scans"))
+
+    before  = snapshot(tree)
+    summary = add_all(db, tree)
+    assert snapshot(tree) == before
+    assert summary["added"] == ncalc - 3
+    reasons = {}
+    for reason, path, details in summary["skipped"]:
+        reasons[os.path.relpath(path, tree)] = reason
+    assert reasons == { os.path.join(sapt, "0201"): "log file not correct or not complete",
+                        os.path.join(sapt, "0202"): "log file cannot be read",
+                        os.path.join(sapt, "0203"): "both a .log and a .log.gz file",
+                        os.path.join(sapt, "0204"): "no log file",
+                        os.path.join("sapt2+-aug-cc-pvdz", "dimer-scans", "methanol#nonsense"): "compound not in alexandria.json",
+                        os.path.join("MP2-aug-cc-pvtz", "monomer-scans", "water", "0401"): "log file not correct or not complete" }
+    con = rdb.open_db(db)
+    assert rdb.select_calcs(con, { "system": [ "methanol#*" ] }) == []
+    assert rdb.verify_db(con) == []
+    con.close()
+
+def test_add_plain_log_and_missing_files(tree, db):
+    # A log file that is not gzipped
+    spdir   = os.path.join(tree, "MP2-aug-cc-pvtz", "monomer-sp", "water", "0401")
+    content = gzip.decompress(read_bytes(os.path.join(spdir, "0401.log.gz")))
+    os.remove(os.path.join(spdir, "0401.log.gz"))
+    with open(os.path.join(spdir, "0401.log"), "wb") as outf:
+        outf.write(content)
+    # No input script, and no potential for the ESP calculation
+    os.remove(os.path.join(tree, sapt, "0202", "0202.py"))
+    os.remove(os.path.join(tree, "HF-aug-cc-pvtz", "monomer-esp", "water", "0000", "grid_esp.dat"))
+    summary = add_all(db, tree)
+    assert summary["added"] == ncalc
+    assert sorted([ note for note, path in summary["notes"] ]) == [ "no file grid_esp.dat", "no input script 0202.py" ]
+    con   = rdb.open_db(db)
+    dicts = rdb.Dictionaries(con, rdb.Zstd())
+    row   = rdb.select_calcs(con, { "type": [ "monomer-sp" ] })[0]
+    name, stored = rdb.read_file(con, dicts, row[0], "log")
+    assert name == "0401.log" and stored == content
+    name, stored = rdb.read_file(con, dicts, row[0], "results")
+    assert json.loads(stored)["logFile"] == "0401.log"
+    con.close()
+
+def test_add_write_json(tree, db):
+    summary = add_all(db, tree, write_json=True)
+    assert summary["added"] == ncalc and summary["json"] == ncalc
+    for reldir, lot, calc, system, index in calc_dirs(tree):
+        assert read_bytes(os.path.join(tree, reldir, "results.json")) == read_bytes(os.path.join(data, reldir, "results.json"))
+        assert not os.path.exists(os.path.join(tree, reldir, "results.json.bak"))
+
+def test_add_with_existing_json(tree, db):
+    # One file that is correct and one with another energy
+    same  = os.path.join(sapt, "0201")
+    other = os.path.join(sapt, "0202")
+    shutil.copyfile(os.path.join(data, same, "results.json"), os.path.join(tree, same, "results.json"))
+    changed = reference(other)
+    changed["energies"]["InteractionEnergy"] += 0.001
+    with open(os.path.join(tree, other, "results.json"), "w") as outf:
+        json.dump(changed, outf)
+    before  = snapshot(tree)
+    summary = add_all(db, tree)
+    assert snapshot(tree) == before
+    assert summary["added"] == ncalc
+    assert [ ( note, os.path.relpath(path, tree) ) for note, path in summary["notes"] ] == \
+        [ ( "energies in the existing results.json differ from those in the log file", other ) ]
+    # The database has the energy from the log file
+    con   = rdb.open_db(db)
+    value = con.execute("SELECT value FROM energy JOIN term ON term.id = term_id JOIN calc ON calc.id = calc_id WHERE term.name = 'InteractionEnergy' AND idx = '0202'").fetchone()[0]
+    con.close()
+    assert value == reference(other)["energies"]["InteractionEnergy"]
+
+def test_write_json_keeps_a_backup(tree, db):
+    same  = os.path.join(sapt, "0201")
+    other = os.path.join(sapt, "0202")
+    shutil.copyfile(os.path.join(data, same, "results.json"), os.path.join(tree, same, "results.json"))
+    with open(os.path.join(tree, other, "results.json"), "w") as outf:
+        outf.write("{}")
+    summary = add_all(db, tree, write_json=True)
+    assert summary["json"] == ncalc - 1
+    assert not os.path.exists(os.path.join(tree, same, "results.json.bak"))
+    assert read_bytes(os.path.join(tree, other, "results.json.bak")) == b"{}"
+    assert read_bytes(os.path.join(tree, other, "results.json")) == read_bytes(os.path.join(data, other, "results.json"))
+
+def test_add_in_parallel(tree, db, tmp_path):
+    for i in range(10):
+        copy_calc(tree, os.path.join(sapt, "0201"), "%04d" % ( 300 + i ))
+    add_all(db, tree, ncore=2)
+    serial = rdb.create_db(str(tmp_path / "serial"))
+    add_all(serial, tree, ncore=1)
+    content = []
+    for path in [ db, serial ]:
+        con = rdb.open_db(path)
+        content.append(con.execute("SELECT method, basis, calctype, system, idx, kind, name, size, sha256 FROM calc JOIN file ON calc.id = calc_id ORDER BY 1, 2, 3, 4, 5, 6").fetchall())
+        assert rdb.verify_db(con) == []
+        con.close()
+    assert len(content[0]) == 3*( ncalc + 10 ) + 2
+    assert content[0] == content[1]
+
+def test_add_is_one_transaction(tree, db, monkeypatch):
+    original = rdb.Writer.add
+    count    = { "n": 0 }
+    def failing_add(self, method, basis, job):
+        count["n"] += 1
+        if count["n"] == 3:
+            raise RuntimeError("stop")
+        original(self, method, basis, job)
+    monkeypatch.setattr(rdb.Writer, "add", failing_add)
+    con = rdb.open_db(db, readonly=False)
+    with pytest.raises(RuntimeError):
+        rdb.add_calcs(con, tree, "sapt2+", "aug-cc-pvdz", monoq=monoq)
+    # Nothing was added
+    assert con.execute("SELECT count(*) FROM calc").fetchone()[0] == 0
+    assert con.execute("SELECT count(*) FROM file").fetchone()[0] == 0
+    assert con.execute("SELECT count(*) FROM energy").fetchone()[0] == 0
+    monkeypatch.setattr(rdb.Writer, "add", original)
+    assert rdb.add_calcs(con, tree, "sapt2+", "aug-cc-pvdz", monoq=monoq)["added"] == 3
+    con.close()
+
+def test_add_needs_the_directory(tree, db):
+    con = rdb.open_db(db, readonly=False)
+    with pytest.raises(rdb.DBError):
+        rdb.add_calcs(con, tree, "MP2", "aug-cc-pvqz", monoq=monoq)
+    con.close()
+
+def test_symbolic_links_are_not_followed(tree, db, tmp_path):
+    # A correct calculation outside the directory tree
+    outside = str(tmp_path / "outside")
+    os.makedirs(outside)
+    for f in os.listdir(os.path.join(tree, sapt, "0201")):
+        shutil.copyfile(os.path.join(tree, sapt, "0201", f), os.path.join(outside, f.replace("0201", "0301")))
+    try:
+        # A link to the directory of a calculation
+        os.symlink(outside, os.path.join(tree, sapt, "0301"))
+    except (OSError, NotImplementedError):
+        pytest.skip("No symbolic links here")
+    # A link to a log file
+    os.makedirs(os.path.join(tree, sapt, "0302"))
+    os.symlink(os.path.join(outside, "0301.log.gz"), os.path.join(tree, sapt, "0302", "0302.log.gz"))
+    # A link to a system and to a type of calculation
+    os.symlink(os.path.join(tree, sapt), os.path.join(tree, "sapt2+-aug-cc-pvdz", "dimer-scans", "water#methanol"))
+    os.symlink(os.path.join(tree, "MP2-aug-cc-pvtz", "monomer-sp"), os.path.join(tree, "MP2-aug-cc-pvtz", "monomer-opt2"))
+    os.symlink(os.path.join(tree, "sapt2+-aug-cc-pvdz", "dimer-scans"), os.path.join(tree, "sapt2+-aug-cc-pvdz", "dimer-opt"))
+    before  = snapshot(outside)
+    summary = add_all(db, tree, write_json=True)
+    assert summary["added"] == ncalc
+    assert snapshot(outside) == before
+    skipped = sorted([ ( os.path.relpath(path, tree), reason ) for reason, path, details in summary["skipped"] ])
+    link    = "symbolic link, not followed"
+    assert skipped == [ ( os.path.join("sapt2+-aug-cc-pvdz", "dimer-opt"), link ),
+                        ( os.path.join(sapt, "0301"), link ),
+                        ( os.path.join(sapt, "0302"), link ),
+                        ( os.path.join("sapt2+-aug-cc-pvdz", "dimer-scans", "water#methanol"), link ) ]
+
+# ----------------------------------------------------------------------
+# list, info
+# ----------------------------------------------------------------------
+
+def test_selection(tree, db, tmp_path):
+    add_all(db, tree)
+    con = rdb.open_db(db)
+    def number(sel):
+        return len(rdb.select_calcs(con, sel))
+    assert number({}) == ncalc
+    assert number({ "method": [ "MP2" ] }) == 2
+    assert number({ "method": [ "MP2", "HF" ] }) == 3
+    assert number({ "method": [ "sapt*" ] }) == 4
+    assert number({ "method": [ "sapt2+" ] }) == 3
+    assert number({ "basis": [ "aug-cc-pvtz" ] }) == 4
+    assert number({ "type": [ "monomer-*" ] }) == 3
+    assert number({ "type": [ "monomer-esp", "dimer-scans" ] }) == 5
+    assert number({ "system": [ "water" ] }) == 3
+    assert number({ "system": [ "*#water" ] }) == 3
+    assert number({ "system": [ "*water" ] }) == 6
+    assert number({ "system": [ "helium#neon", "water" ] }) == 4
+    assert number({ "index": [ "0000" ] }) == 2
+    assert number({ "index": [ "020?" ] }) == 4
+    assert number({ "system": [ "water" ], "method": [ "MP2" ], "type": [ "monomer-opt" ] }) == 1
+    assert number({ "system": [ "argon" ] }) == 0
+    # A selection file as for run_calcs.py, and one as for ACT
+    selfile = str(tmp_path / "sel.dat")
+    with open(selfile, "w") as outf:
+        outf.write("methanol#water\n\nhelium#neon|Train\nargon#argon\n")
+    systems = rdb.read_selection_file(selfile)
+    assert systems == [ "methanol#water", "helium#neon", "argon#argon" ]
+    assert number({ "systems": systems }) == 4
+    assert number({ "systems": systems, "method": [ "sapt2+" ] }) == 3
+    assert number({ "systems": [] }) == 0
+    rows = rdb.select_calcs(con, { "method": [ "sapt2+" ] })
+    assert [ row[1:8] for row in rows ] == [ ( "sapt2+", "aug-cc-pvdz", "dimer-scans", "methanol#water", index, "SP", 9 )
+                                             for index in [ "0201", "0202", "0203" ] ]
+    assert rdb.count_calcs(con, { "type": [ "dimer-scans" ] }) == \
+        [ ( "sapt2+", "aug-cc-pvdz", "dimer-scans", "methanol#water", 3 ),
+          ( "sapt2+(ccd)dmp2", "aug-cc-pvtz", "dimer-scans", "helium#neon", 1 ) ]
+    con.close()
+
+def test_info(tree, db):
+    add_all(db, tree)
+    con  = rdb.open_db(db)
+    info = rdb.db_info(con, db)
+    con.close()
+    assert info["ncalc"] == ncalc and info["nterm"] > 26
+    assert ( "sapt2+", "aug-cc-pvdz", "dimer-scans", 1, 3 ) in info["groups"]
+    assert len(info["groups"]) == 5
+    assert [ ( kind, number ) for kind, number, size, stored in info["files"] ] == \
+        [ ( "esp", 1 ), ( "grid", 1 ), ( "input", ncalc ), ( "log", ncalc ), ( "results", ncalc ) ]
+    for kind, number, size, stored in info["files"]:
+        assert stored < size
+
+# ----------------------------------------------------------------------
+# extract, verify
+# ----------------------------------------------------------------------
+
+def check_extracted(outdir:str, tree:str, esp:bool):
+    '''What was extracted is identical to the files in tree. Returns
+    the number of calculations found.'''
+    found = calc_dirs(outdir)
+    for reldir, lot, calc, system, index in found:
+        names = sorted(os.listdir(os.path.join(outdir, reldir)))
+        logs  = [ name for name in names if name.startswith(index + ".log") ]
+        assert len(logs) == 1
+        expected = [ index + ".py", logs[0], "results.json" ]
+        if esp and calc == "esp":
+            expected += [ "grid.dat", "grid_esp.dat" ]
+        assert names == sorted(expected)
+        for name in names:
+            mine   = read_bytes(os.path.join(outdir, reldir, name))
+            theirs = read_bytes(os.path.join(tree, reldir, name))
+            if name.endswith(".gz"):
+                # gzip files of the same content need not be the same
+                mine   = gzip.decompress(mine)
+                theirs = gzip.decompress(theirs)
+            assert mine == theirs, os.path.join(reldir, name)
+    return len(found)
+
+def test_extract(tree, db, tmp_path):
+    # One log file that is not gzipped
+    spdir   = os.path.join(tree, "MP2-aug-cc-pvtz", "monomer-sp", "water", "0401")
+    content = gzip.decompress(read_bytes(os.path.join(spdir, "0401.log.gz")))
+    os.remove(os.path.join(spdir, "0401.log.gz"))
+    with open(os.path.join(spdir, "0401.log"), "wb") as outf:
+        outf.write(content)
+    add_all(db, tree, write_json=True)
+    con = rdb.open_db(db)
+    # Everything, without and with the ESP files
+    out1    = str(tmp_path / "out1")
+    summary = rdb.extract_calcs(con, {}, out1)
+    assert summary == { "calcs": ncalc, "files": 3*ncalc, "existing": [] }
+    assert check_extracted(out1, tree, False) == ncalc
+    out2    = str(tmp_path / "out2")
+    summary = rdb.extract_calcs(con, {}, out2, esp=True)
+    assert summary == { "calcs": ncalc, "files": 3*ncalc + 2, "existing": [] }
+    assert check_extracted(out2, tree, True) == ncalc
+    # A selection
+    out3    = str(tmp_path / "out3")
+    summary = rdb.extract_calcs(con, { "system": [ "methanol#water" ], "index": [ "0202", "0203" ] }, out3)
+    assert summary["calcs"] == 2 and summary["files"] == 6
+    assert check_extracted(out3, tree, False) == 2
+    # Existing files are not overwritten
+    target = os.path.join(out3, sapt, "0202", "0202.py")
+    with open(target, "w") as outf:
+        outf.write("mine\n")
+    before  = snapshot(out3)
+    summary = rdb.extract_calcs(con, { "system": [ "methanol#water" ] }, out3)
+    assert summary["calcs"] == 3 and summary["files"] == 3 and len(summary["existing"]) == 6
+    assert read_bytes(target) == b"mine\n"
+    for name, content in before.items():
+        assert read_bytes(os.path.join(out3, name)) == content
+    con.close()
+
+def test_extract_with_dictionaries(tree, db, tmp_path):
+    # Enough calculations to train dictionaries on
+    for i in range(30):
+        copy_calc(tree, os.path.join(sapt, "0201"), "%04d" % ( 300 + i ))
+    summary = add_all(db, tree, write_json=True)
+    assert summary["added"] == ncalc + 30
+    con = rdb.open_db(db)
+    assert [ row[0] for row in con.execute("SELECT kind FROM dict ORDER BY kind") ] == [ "input", "log", "results" ]
+    # The SAPT calculations were compressed with the dictionaries. The
+    # three calculations that were added before those and the ESP files
+    # were not.
+    assert con.execute("SELECT count(*) FROM file JOIN calc ON calc.id = calc_id WHERE dict_id IS NULL AND method LIKE 'sapt%'").fetchone()[0] == 0
+    assert con.execute("SELECT kind, count(*) FROM file WHERE dict_id IS NULL GROUP BY kind ORDER BY kind").fetchall() == \
+        [ ( "esp", 1 ), ( "grid", 1 ), ( "input", 3 ), ( "log", 3 ), ( "results", 3 ) ]
+    assert rdb.verify_db(con) == []
+    outdir = str(tmp_path / "out")
+    rdb.extract_calcs(con, {}, outdir, esp=True)
+    assert check_extracted(outdir, tree, True) == ncalc + 30
+    con.close()
+    # Calculations that are added later use the dictionaries that are there
+    copy_calc(tree, os.path.join(sapt, "0202"), "0400")
+    assert add_all(db, tree)["added"] == 1
+    con = rdb.open_db(db)
+    assert con.execute("SELECT count(*) FROM dict").fetchone()[0] == 3
+    assert con.execute("SELECT count(*) FROM file JOIN calc ON calc.id = calc_id WHERE idx = '0400' AND dict_id IS NOT NULL").fetchone()[0] == 3
+    assert rdb.verify_db(con) == []
+    con.close()
+
+def test_verify_detects_damage(tree, db):
+    add_all(db, tree)
+    con = rdb.open_db(db)
+    assert rdb.verify_db(con) == []
+    con.close()
+
+    def damage(statement:str)->list:
+        '''The problems that verify finds after a change, which is undone.'''
+        con = rdb.open_db(db, readonly=False)
+        con.execute("PRAGMA foreign_keys = OFF")
+        con.execute("BEGIN")
+        con.execute(statement)
+        problems = rdb.verify_db(con)
+        con.execute("ROLLBACK")
+        assert rdb.verify_db(con) == []
+        con.close()
+        return problems
+
+    # The content of a file was changed
+    problems = damage("UPDATE file SET data = CAST(substr(data, 1, 100) || x'00112233' || substr(data, 105) AS BLOB) WHERE kind = 'log' AND calc_id = 1")
+    assert len(problems) == 1
+    problems = damage("UPDATE file SET data = 'text' WHERE kind = 'results' AND calc_id = 1")
+    assert len(problems) == 1
+    problems = damage("UPDATE file SET data = (SELECT data FROM file WHERE kind = 'input' AND calc_id = 2) WHERE kind = 'input' AND calc_id = 1")
+    assert len(problems) == 1 and "checksum" in problems[0]
+    # A file is gone, and an energy was changed
+    problems = damage("DELETE FROM file WHERE kind = 'log' AND calc_id = 3")
+    assert len(problems) == 1 and "no log file" in problems[0]
+    problems = damage("UPDATE energy SET value = value + 1e-6 WHERE calc_id = 4 AND term_id = (SELECT min(term_id) FROM energy WHERE calc_id = 4)")
+    assert len(problems) == 1 and "energies" in problems[0]
+    # A calculation is gone but its files are not
+    problems = damage("DELETE FROM calc WHERE id = 5")
+    assert len(problems) > 0
+
+# ----------------------------------------------------------------------
+# The command line
+# ----------------------------------------------------------------------
+
+def run_script(args:list, cwd:str):
+    return subprocess.run([ sys.executable, os.path.join(top, "results_db.py") ] + args,
+                          cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+def test_command_line(tree, db, tmp_path):
+    add_all(db, tree)
+    cwd = str(tmp_path)
+    run = run_script([ "list", "test" ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert len(run.stdout.splitlines()) == ncalc + 1
+    run = run_script([ "list", "test.db", "-system", "*#water", "-count" ], cwd)
+    assert run.stdout.splitlines()[1].split() == [ "sapt2+", "aug-cc-pvdz", "dimer-scans", "methanol#water", "3" ]
+    run = run_script([ "info", "test.db" ], cwd)
+    assert run.returncode == 0 and "Calculations %d" % ncalc in run.stdout
+    run = run_script([ "verify", "test.db" ], cwd)
+    assert run.returncode == 0 and "intact" in run.stdout
+    run = run_script([ "extract", "test.db", "-type", "monomer-esp", "-esp", "-o", "out" ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert sorted(os.listdir(os.path.join(cwd, "out", "HF-aug-cc-pvtz", "monomer-esp", "water", "0000"))) == \
+        [ "0000.log.gz", "0000.py", "grid.dat", "grid_esp.dat", "results.json" ]
+    # Errors come without a traceback
+    run = run_script([ "create", "test" ], cwd)
+    assert run.returncode != 0 and "not overwritten" in run.stderr and not "Traceback" in run.stderr
+    run = run_script([ "list", "nosuch.db" ], cwd)
+    assert run.returncode != 0 and not "Traceback" in run.stderr
+    # verify fails for a damaged database
+    con = sqlite3.connect(db)
+    con.execute("DELETE FROM file WHERE kind = 'log' AND calc_id = 1")
+    con.commit()
+    con.close()
+    run = run_script([ "verify", "test.db" ], cwd)
+    assert run.returncode != 0 and "no log file" in run.stdout
+
+def test_command_line_add(tree, tmp_path):
+    # The charges and multiplicities come from alexandria.json here
+    pytest.importorskip("mol_csv_api")
+    cwd = str(tmp_path)
+    run = run_script([ "create", "mine", "-desc", "My calculations" ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert os.path.isfile(os.path.join(cwd, "mine.db"))
+    before = snapshot(tree)
+    run = run_script([ "add", "mine", "-dir", tree, "-method", "sapt2+", "-basis", "aug-cc-pvdz" ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert "Added 3 calculations" in run.stdout
+    assert snapshot(tree) == before
+    assert not os.path.exists(os.path.join(cwd, "results_db.log"))
+    # From the directory with the calculations, with results.json
+    run = run_script([ "add", os.path.join(cwd, "mine.db"), "-method", "MP2", "-basis", "aug-cc-pvtz",
+                       "-write_json", "-ncore", "1" ], tree)
+    assert run.returncode == 0, run.stderr
+    assert "Added 2 calculations" in run.stdout and "Wrote 2 results.json files" in run.stdout
+    reldir = os.path.join("MP2-aug-cc-pvtz", "monomer-opt", "water", "0000")
+    assert read_bytes(os.path.join(tree, reldir, "results.json")) == read_bytes(os.path.join(data, reldir, "results.json"))
+    run = run_script([ "add", "mine", "-dir", tree, "-method", "sapt2+", "-basis", "aug-cc-pvdz" ], cwd)
+    assert "Added 0 calculations" in run.stdout and "3 calculations were in the database already" in run.stdout
+    run = run_script([ "verify", "mine" ], cwd)
+    assert run.returncode == 0 and "5 calculations" in run.stdout
