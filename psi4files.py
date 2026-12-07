@@ -79,6 +79,7 @@ class Psi4Files:
             return
         self.MD        = []
         self.reference = []
+        self.refFiles  = []
         for i in range(self.nmols):
             self.MD.append(gmd.MoleculeDict())
             # Fetch the charges
@@ -88,6 +89,7 @@ class Psi4Files:
             # Read reference structure from sdf database
             filename = os.path.join(compounds, f"{molnames[i]}.{fileformat}")
             self.reference.append(os.path.exists(filename))
+            self.refFiles.append(filename)
             if self.reference[i]:
                 self.MD[i].read(molnames[i], filename, fileformat, mymol.charge)
             elif logf:
@@ -100,6 +102,30 @@ class Psi4Files:
         self.jobtype   = "SP"
         self.json      = json
         self.firstDone = False
+
+    def reference_mismatch(self, k:int, elements:list, charge:int)->str:
+        '''Return why the atoms of a calculation do not fit the reference
+        structure of compound k, or an empty string if they do.'''
+        refelem = [ a["element"] for a in self.MD[k].atoms ]
+        if len(elements) != len(refelem):
+            return ("the calculation has %d atoms, the reference structure %d" %
+                    ( len(elements), len(refelem) ))
+        if charge != self.MD[k].charge:
+            return ("the charge is %d in the calculation and %d in the reference structure" %
+                    ( charge, self.MD[k].charge ))
+        if elements == refelem:
+            return ""
+        if sorted(elements) != sorted(refelem):
+            what = "the elements differ"
+        else:
+            what = "the atom order differs"
+        first = next(i for i in range(len(elements)) if elements[i] != refelem[i])
+        msg = ("%s, atom %d is %s in the calculation but %s in the reference structure" %
+               ( what, first+1, elements[first], refelem[first] ))
+        maxshow = 30
+        if len(elements) <= maxshow:
+            msg += " (calculation %s, reference %s)" % ( " ".join(elements), " ".join(refelem) )
+        return msg
 
     def update_energy_minimum(self, energy:float):
         '''Pass the interaction energy of one of the calculations of
@@ -266,11 +292,21 @@ class Psi4Files:
                 self.charges.append(0)
             if self.status == Psi4Error.OK:
                 if self.reference[k]:
-                    coordsOK = self.MD[k].update_coordinates(elements[offset:], coords, frag_charges[k])
+                    mismatch = self.reference_mismatch(k, elements[offset:], frag_charges[k])
+                    if mismatch:
+                        logf.write("Cannot use the reference structure %s for %s: %s\n" %
+                                   ( self.refFiles[k], molnames[k], mismatch ))
+                        coordsOK = False
+                    else:
+                        coordsOK = self.MD[k].update_coordinates(elements[offset:], coords, frag_charges[k])
+                        if not coordsOK:
+                            logf.write("Cannot copy the coordinates of %s onto the reference structure %s\n" %
+                                       ( molnames[k], self.refFiles[k] ))
                 else:
                     coordsOK = self.MD[k].from_coords_elements(molnames[k], elements[offset:], coords, frag_charges[k])
+                    if not coordsOK:
+                        logf.write("Cannot determine the bonds in %s from its coordinates using RDKit\n" % molnames[k])
                 if not coordsOK:
-                    logf.write("Cannot analyze coordinates for %s using RDKit\n" % molnames[k])
                     self.status = Psi4Error.Coordinates
             if debug:
                 logf.write("1. There are %d atoms for %s k = %d\n" % ( len(self.MD[k].atoms), molnames[k], k ) )

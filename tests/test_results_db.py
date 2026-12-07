@@ -1067,6 +1067,43 @@ def test_molprop_incomplete_dipole(tree, db, tmp_path, monkeypatch):
         assert "Incomplete dipole" in inf.read()
     assert b"water" in read_bytes(os.path.join(work, "out.xml"))
 
+def test_molprop_reference_mismatch(tree, db, tmp_path, monkeypatch):
+    need_molprop_modules()
+    # The atoms of a calculation that do not fit the reference structure
+    # are not reordered, the log file says why the calculation is left out.
+    work = str(tmp_path / "work")
+    os.makedirs(work)
+    monkeypatch.chdir(work)
+    reldir = os.path.join("MP2-aug-cc-pvtz", "monomer-sp", "water", "0401")
+    for change, expect, error in [
+            ( lambda atoms: atoms[1:] + atoms[:1],
+              "the atom order differs, atom 1 is H in the calculation but O in the reference structure (calculation H H O, reference O H H)",
+              "Coordinates incorrect" ),
+            ( lambda atoms: atoms[:2],
+              "the calculation has 2 atoms, the reference structure 3",
+              "Inconsistent number of atoms" ),
+            ( lambda atoms: [ dict(a, elem="F") if a["elem"] == "O" else a for a in atoms ],
+              "the elements differ, atom 1 is F in the calculation but O in the reference structure",
+              "Coordinates incorrect" ) ]:
+        full = str(tmp_path / "full")
+        shutil.rmtree(full, ignore_errors=True)
+        shutil.copytree(data, full)
+        path = os.path.join(full, reldir, "results.json")
+        with open(path, "r") as inf:
+            results = json.load(inf)
+        results["mols"][0]["atoms"] = change(results["mols"][0]["atoms"])
+        with open(path, "w") as outf:
+            json.dump(results, outf)
+        logfn = os.path.join(work, "out.log")
+        directory_molprop(full, "MP2", "aug-cc-pvtz", os.path.join(work, "out.xml"), logfn,
+                          { "compounds": compounds })
+        with open(logfn, "r") as inf:
+            log = inf.read()
+        refsdf = os.path.join(compounds, "water.sdf")
+        assert ("Cannot use the reference structure %s for water: %s" % ( refsdf, expect )) in log, log
+        assert ("Psi4Error: %s" % error) in log, log
+        assert "using RDKit" not in log
+
 # ----------------------------------------------------------------------
 # A data set in several databases
 # ----------------------------------------------------------------------
