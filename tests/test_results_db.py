@@ -1516,3 +1516,16 @@ def test_add_finite_differences(tmp_path):
     name, content = data.read_file(rdb.select_calcs(con, {})[0][0], "results")
     assert content == read_bytes(os.path.join(findif, hi_dir, "results.json"))
     con.close()
+
+def test_output_to_a_closed_pipe(db, tmp_path):
+    # Like quitting less or head before all output is read: much more
+    # output than fits in the pipe, of which one line is read
+    query = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 200000) SELECT x FROM c"
+    proc  = subprocess.Popen([ sys.executable, os.path.join(top, "results_db.py"), "sql", db, query ],
+                             cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc.stdout.readline()
+    proc.stdout.close()
+    stderr = proc.stderr.read()
+    proc.stderr.close()
+    assert proc.wait() == 141
+    assert stderr == b""

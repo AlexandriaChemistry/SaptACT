@@ -1869,6 +1869,15 @@ def main():
     args = parse_args()
     try:
         args.func(args)
+        # Write what is left now, such that a closed pipe shows up here
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The output went to a program that stopped reading, like less or
+        # head. Stop quietly, as other command line tools do, without
+        # Python complaining once more when it flushes the output at exit.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        sys.exit(141)
     except DBError as err:
         sys.exit("Error: %s" % str(err))
     except sqlite3.Error as err:
