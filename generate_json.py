@@ -301,12 +301,17 @@ class Psi4Reader:
         for comp, atoms in mols:
             self.add_mol(comp, monoq, atoms)
 
-    def read_geometry(self, index:int):
+    def read_geometry(self, index:int, end:int=None):
+        '''Read the next geometry from line index on, but not from line
+        end or later.'''
+        if end is None:
+            end = len(self.logLines)
         xUnitFactor = None
         logcoords   = []
-        while index < len(self.logLines):
+        while index < end:
             line = self.logLines[index].strip()
-            if line.find("Geometry (in Angstrom)") >= 0:
+            # Finite difference calculations print the geometry in Bohr
+            if line.find("Geometry (in Angstrom)") >= 0 or line.find("Geometry (in Bohr)") >= 0:
                 xUnitFactor = extractUnit(line)
                 break
             index += 1
@@ -438,15 +443,56 @@ class Psi4Reader:
         self.logcoordsToMydict(logcoords, monoq, compounds)
         return True
 
+    def reference_lines(self)->int:
+        '''For a gradient from finite differences of energies, the number
+        of lines that belong to the calculation at the reference geometry,
+        which Psi4 does first, before the displaced geometries. For other
+        log files the number of lines. Returns -1 if the reference
+        calculation cannot be identified.'''
+        nlines = len(self.logLines)
+        if not any([ line.find("FiniteDifference Computations") >= 0 for line in self.logLines ]):
+            return nlines
+        geoms = [ i for i in range(nlines) if self.logLines[i].find("Geometry (in ") >= 0 ]
+        end   = nlines
+        if len(geoms) > 1:
+            end = geoms[1]
+        # Psi4 prints the energy at the reference geometry afterwards
+        reference = None
+        for line in self.logLines:
+            if line.find("Energy without displacement:") >= 0:
+                try:
+                    reference = float(line.split()[-1])
+                except ValueError:
+                    pass
+                break
+        if reference is None:
+            self.msgs.append("No energy without displacement for the finite differences in %s" % self.logFile)
+            return -1
+        for line in self.logLines[:end]:
+            if line.lower().find("total energy") >= 0:
+                for word in line.replace("=", " ").split():
+                    try:
+                        if abs(float(word) - reference) < 1e-8:
+                            return end
+                    except ValueError:
+                        pass
+        self.msgs.append("The first calculation is not the one at the reference geometry in %s" % self.logFile)
+        return -1
+
     def read_sp_log(self, compounds:list, monoq:dict)->bool:
         if len(self.logLines) == 0:
             self.msgs.append("Empty or missing logfile %s" % self.logFile)
             return False
         logcoords   = []
-        for ii in range(len(self.logLines)):
+        # Of a gradient from finite differences, only the calculation at
+        # the reference geometry
+        nlines = self.reference_lines()
+        if nlines < 0:
+            return False
+        for ii in range(nlines):
             line = self.logLines[ii].strip()
-            if line.find("Geometry") >= 0:
-                _, logcoords = self.read_geometry(ii)
+            if line.find("Geometry (in ") >= 0:
+                _, logcoords = self.read_geometry(ii, nlines)
             if line.find("-Total Gradient:") >= 0:
                 forces = []
                 for k in range(ii+3, ii+3 + len(logcoords)):
