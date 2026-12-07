@@ -1,0 +1,35 @@
+{
+    "energies": {
+        "energy": -295.4737443934703
+    },
+    "index": "0000",
+    "jobtype": "SP",
+    "logFile": "0000.log.gz",
+    "method": "MP2-aug-cc-pvtz",
+    "mols": [
+        {
+            "atoms": [
+                {
+                    "coords": [
+                        0.0,
+                        0.0,
+                        -0.01124337364668473
+                    ],
+                    "elem": "I"
+                },
+                {
+                    "coords": [
+                        0.0,
+                        0.0,
+                        1.415756058252169
+                    ],
+                    "elem": "H"
+                }
+            ],
+            "charge": 0,
+            "compound": "hydrogen-iodide",
+            "mult": 1
+        }
+    ],
+    "system": "hydrogen-iodide"
+}

@@ -1451,3 +1451,54 @@ def test_molprop_of_several_databases(two, tmp_path, monkeypatch):
         files.append(read_bytes(output))
     assert files[0] == files[1]
     assert files[0].count(b"<experiment") >= 4 and b"methanol#water" in files[0]
+
+# ----------------------------------------------------------------------
+# Gradients from finite differences of energies
+# ----------------------------------------------------------------------
+
+findif  = os.path.join(here, "data-findif")
+hi_dir  = os.path.join("MP2-aug-cc-pvtz", "monomer-sp", "hydrogen-iodide", "0000")
+hi_q    = { "hydrogen-iodide": { "charge": 0, "mult": 1, "natom": 2 } }
+
+def read_hi(logfile:str, lines:list=None):
+    return gj.read_psi4_log(logfile, "MP2-aug-cc-pvtz", "sp", [ "hydrogen-iodide" ], hi_q,
+                            "0000", "hydrogen-iodide", lines=lines)
+
+def test_reader_finite_differences():
+    # With an ECP basis set Psi4 computes the MP2 gradient from the
+    # energies at displaced geometries, all printed in Bohr. Only the
+    # first calculation, at the reference geometry, counts.
+    logfile = os.path.join(findif, hi_dir, "0000.log.gz")
+    results, msgs = read_hi(logfile)
+    assert msgs == []
+    with open(os.path.join(findif, hi_dir, "results.json"), "r") as inf:
+        assert results == json.load(inf)
+    atoms = results["mols"][0]["atoms"]
+    assert [ atom["elem"] for atom in atoms ] == [ "I", "H" ]
+    # The reference geometry, converted from Bohr
+    assert atoms[1]["coords"][2] == pytest.approx(2.675392275651*gj.Bohr, abs=1e-9)
+    # The energy of the reference calculation, not of the last displaced one
+    assert results["energies"]["energy"] == pytest.approx(-295.4737443934703, abs=1e-9)
+    lines = gj.read_log_lines(logfile)
+    # A job that stopped before the finite differences were done
+    stop = [ i for i, line in enumerate(lines) if line.find("FiniteDifference Results") >= 0 ][0]
+    results, msgs = read_hi(logfile, lines[:stop])
+    assert results is None and "without displacement" in msgs[0]
+    # A log in which the first calculation is not at the reference geometry
+    changed = [ line.replace("Energy without displacement: -295.4856849574",
+                             "Energy without displacement: -295.4856849000") for line in lines ]
+    results, msgs = read_hi(logfile, changed)
+    assert results is None and "reference geometry" in msgs[0]
+
+def test_add_finite_differences(tmp_path):
+    tree = str(tmp_path / "calcs")
+    shutil.copytree(findif, tree)
+    os.remove(os.path.join(tree, hi_dir, "results.json"))
+    path = rdb.create_db(str(tmp_path / "findif"))
+    con  = rdb.open_db(path, readonly=False)
+    summary = rdb.add_calcs(con, tree, "MP2", "aug-cc-pvtz", monoq=hi_q)
+    assert summary["added"] == 1 and summary["skipped"] == []
+    data = rdb.DataSet(con=con, name="findif")
+    name, content = data.read_file(rdb.select_calcs(con, {})[0][0], "results")
+    assert content == read_bytes(os.path.join(findif, hi_dir, "results.json"))
+    con.close()
