@@ -71,13 +71,16 @@ def copy_calc(tree:str, reldir:str, newindex:str)->str:
 
 def add_all(path:str, tree:str, **kwargs)->dict:
     '''Add all the levels of theory below tree to the database.'''
-    total = { "added": 0, "present": 0, "json": 0, "skipped": [], "notes": [] }
+    total = {}
     con   = rdb.open_db(path, readonly=False)
     try:
         for method, basis in lots:
             summary = rdb.add_calcs(con, tree, method, basis, monoq=monoq, **kwargs)
-            for key in total:
-                total[key] += summary[key]
+            for key in summary:
+                if key in total:
+                    total[key] += summary[key]
+                else:
+                    total[key] = summary[key]
     finally:
         con.close()
     return total
@@ -669,3 +672,268 @@ def test_command_line_add(tree, tmp_path):
     assert "Added 0 calculations" in run.stdout and "3 calculations were in the database already" in run.stdout
     run = run_script([ "verify", "mine" ], cwd)
     assert run.returncode == 0 and "5 calculations" in run.stdout
+
+# ----------------------------------------------------------------------
+# add -update and -remove_files
+# ----------------------------------------------------------------------
+
+def rewrite_log(logfile:str, change):
+    '''Apply a change to the content of a gzipped log file.'''
+    content = gzip.decompress(read_bytes(logfile))
+    with open(logfile, "wb") as outf:
+        outf.write(gzip.compress(change(content)))
+
+def test_add_update(tree, db):
+    add_all(db, tree)
+    con   = rdb.open_db(db)
+    dicts = rdb.Dictionaries(con, rdb.Zstd())
+    old   = {}
+    for row in rdb.select_calcs(con, { "method": [ "sapt2+" ] }):
+        old[row[5]] = rdb.read_file(con, dicts, row[0], "log")[1]
+    con.close()
+    # A log file with a line more, an input script with a line more, and
+    # a log file that is not correct anymore
+    rewrite_log(os.path.join(tree, sapt, "0201", "0201.log.gz"), lambda content: content + b"\nOne more line\n")
+    with open(os.path.join(tree, sapt, "0202", "0202.py"), "ab") as outf:
+        outf.write(b"# One more line\n")
+    rewrite_log(os.path.join(tree, sapt, "0203", "0203.log.gz"), lambda content: content[:len(content)//2])
+    # Without -update nothing happens
+    summary = add_all(db, tree)
+    assert summary["added"] == 0 and summary["updated"] == 0 and summary["present"] == ncalc
+    assert summary["skipped"] == []
+    before  = snapshot(tree)
+    summary = add_all(db, tree, update=True)
+    assert snapshot(tree) == before
+    assert summary["added"] == 0 and summary["updated"] == 2 and summary["present"] == ncalc - 3
+    assert [ ( os.path.relpath(path, tree), reason ) for reason, path, details in summary["skipped"] ] == \
+        [ ( os.path.join(sapt, "0203"), "log file not correct or not complete, the calculation in the database is kept" ) ]
+    con   = rdb.open_db(db)
+    dicts = rdb.Dictionaries(con, rdb.Zstd())
+    rows  = rdb.select_calcs(con, {})
+    assert len(rows) == ncalc
+    assert con.execute("SELECT count(*) FROM file").fetchone()[0] == 3*ncalc + 2
+    for row in rdb.select_calcs(con, { "method": [ "sapt2+" ] }):
+        log = rdb.read_file(con, dicts, row[0], "log")[1]
+        inp = rdb.read_file(con, dicts, row[0], "input")[1]
+        if row[5] == "0201":
+            assert log == old["0201"] + b"\nOne more line\n"
+        else:
+            assert log == old[row[5]]
+        assert inp == before[os.path.join(sapt, row[5], row[5] + ".py")]
+    assert rdb.verify_db(con) == []
+    con.close()
+    # Now all is the same, apart from the log file that is not correct
+    summary = add_all(db, tree, update=True)
+    assert summary["updated"] == 0 and summary["present"] == ncalc - 1 and len(summary["skipped"]) == 1
+    # Files that are gone are no reason to change the database
+    os.remove(os.path.join(tree, sapt, "0203", "0203.log.gz"))
+    os.remove(os.path.join(tree, sapt, "0202", "0202.py"))
+    summary = add_all(db, tree, update=True)
+    assert summary["updated"] == 0 and summary["present"] == ncalc and summary["skipped"] == []
+
+def test_remove_files(tree, db, tmp_path):
+    # A file that is not stored
+    extra = os.path.join(tree, sapt, "0201", "0201.out")
+    with open(extra, "w") as outf:
+        outf.write("Energy 1.0\n")
+    before  = snapshot(tree)
+    summary = add_all(db, tree, write_json=True, remove_files=True)
+    assert summary["added"] == ncalc and summary["remove_problems"] == []
+    # Log files and input scripts of all calculations and two ESP files
+    assert summary["removed"] == 2*ncalc + 2
+    after = snapshot(tree)
+    left  = [ os.path.basename(name) for name in after ]
+    assert sorted(left) == sorted([ "results.json" ]*ncalc + [ "0201.out" ])
+    assert after[os.path.relpath(extra, tree)] == before[os.path.relpath(extra, tree)]
+    # All that was deleted comes back out of the database
+    con    = rdb.open_db(db)
+    assert rdb.verify_db(con) == []
+    outdir = str(tmp_path / "out")
+    rdb.extract_calcs(con, {}, outdir, esp=True)
+    con.close()
+    restored = snapshot(outdir)
+    for name, content in before.items():
+        if name.endswith(".out"):
+            continue
+        if name.endswith(".gz"):
+            assert gzip.decompress(restored[name]) == gzip.decompress(content)
+        else:
+            assert restored[name] == content
+    # The directories without log file are not a problem later on
+    summary = add_all(db, tree, remove_files=True)
+    assert summary["added"] == 0 and summary["present"] == ncalc and summary["removed"] == 0
+    assert summary["skipped"] == []
+    assert snapshot(tree) == after
+
+def test_remove_files_only_of_what_was_added(tree, db):
+    add_all(db, tree)
+    copy_calc(tree, os.path.join(sapt, "0201"), "0301")
+    summary = add_all(db, tree, remove_files=True)
+    assert summary["added"] == 1 and summary["removed"] == 2
+    assert os.listdir(os.path.join(tree, sapt, "0301")) == []
+    assert sorted(os.listdir(os.path.join(tree, sapt, "0201"))) == [ "0201.log.gz", "0201.py" ]
+
+def test_remove_files_none_if_a_check_fails(tree, db, monkeypatch):
+    original = rdb.read_file
+    def other_file(con, dicts, calc_id, kind):
+        name, content = original(con, dicts, calc_id, kind)
+        if kind == "input" and name == "0202.py":
+            content += b"x"
+        return name, content
+    monkeypatch.setattr(rdb, "read_file", other_file)
+    before  = snapshot(tree)
+    con     = rdb.open_db(db, readonly=False)
+    summary = rdb.add_calcs(con, tree, "sapt2+", "aug-cc-pvdz", monoq=monoq, remove_files=True)
+    # The calculations are in the database, and all files still on disk
+    assert summary["added"] == 3 and summary["removed"] == 0
+    assert len(summary["remove_problems"]) == 1 and "0202.py" in summary["remove_problems"][0]
+    assert snapshot(tree) == before
+    assert len(rdb.select_calcs(con, {})) == 3
+    con.close()
+
+def test_remove_files_checks_the_file_on_disk(tree, db, monkeypatch):
+    # A file that changes between storing and deleting
+    original = rdb.remove_stored_files
+    def change_first(con, zs, method, basis, stored):
+        for calctype, system, index, paths in stored:
+            if index == "0203":
+                with open(paths["input"], "ab") as outf:
+                    outf.write(b"# changed\n")
+        return original(con, zs, method, basis, stored)
+    monkeypatch.setattr(rdb, "remove_stored_files", change_first)
+    con     = rdb.open_db(db, readonly=False)
+    summary = rdb.add_calcs(con, tree, "sapt2+", "aug-cc-pvdz", monoq=monoq, remove_files=True)
+    con.close()
+    assert summary["added"] == 3 and summary["removed"] == 0 and len(summary["remove_problems"]) == 1
+    assert len(os.listdir(os.path.join(tree, sapt, "0201"))) == 2
+    assert len(os.listdir(os.path.join(tree, sapt, "0203"))) == 2
+
+# ----------------------------------------------------------------------
+# energies, sql, remove
+# ----------------------------------------------------------------------
+
+def test_energies(tree, db):
+    add_all(db, tree)
+    con = rdb.open_db(db)
+    terms, rows = rdb.energy_table(con, { "method": [ "sapt2+" ] })
+    assert len(terms) == 22 and len(rows) == 3
+    for method, basis, calctype, system, index, values in rows:
+        ref = reference(os.path.join(sapt, index))["energies"]
+        assert ( method, basis, calctype, system ) == ( "sapt2+", "aug-cc-pvdz", "dimer-scans", "methanol#water" )
+        assert dict(zip(terms, values)) == ref
+    # Terms in the order asked for, with wildcards
+    terms, rows = rdb.energy_table(con, { "type": [ "dimer-scans" ] }, [ "InteractionEnergy", "Disp2*", "Nonsense" ])
+    assert terms[0] == "InteractionEnergy" and len(terms) > 3
+    assert all([ term.startswith("Disp2") for term in terms[1:] ])
+    assert len(rows) == 4
+    # helium#neon was done at another SAPT level, with other terms
+    ccd = terms.index("Disp2 (CCD)")
+    assert [ row[5][ccd] is None for row in rows ] == [ True, True, True, False ]
+    # Calculations without the term are left out
+    terms, rows = rdb.energy_table(con, {}, [ "InteractionEnergy" ])
+    assert len(rows) == 4
+    terms, rows = rdb.energy_table(con, { "type": [ "monomer-opt" ] })
+    assert terms == [ "energy", "ZPVE" ] or terms == [ "ZPVE", "energy" ]
+    assert len(rows) == 1
+    terms, rows = rdb.energy_table(con, { "system": [ "argon" ] })
+    assert terms == [] and rows == []
+    con.close()
+
+def test_sql(tree, db):
+    add_all(db, tree)
+    con = rdb.open_db(db)
+    header, rows = rdb.run_query(con, "SELECT system, count(*) AS number FROM calc GROUP BY system ORDER BY system")
+    assert header == [ "system", "number" ]
+    assert rows == [ ( "helium#neon", 1 ), ( "methanol#water", 3 ), ( "water", 3 ) ]
+    header, rows = rdb.run_query(con, "SELECT value FROM calc JOIN energy ON calc.id = calc_id JOIN term ON term.id = term_id WHERE term.name = 'InteractionEnergy' AND idx = '0201'")
+    assert rows == [ ( reference(os.path.join(sapt, "0201"))["energies"]["InteractionEnergy"], ) ]
+    con.close()
+    # Nothing but reading, also on a connection that could write
+    for readonly in [ True, False ]:
+        con = rdb.open_db(db, readonly=readonly)
+        for statement in [ "DELETE FROM calc", "UPDATE energy SET value = 0", "DROP TABLE file",
+                           "INSERT INTO meta VALUES ('a', 'b')", "CREATE TABLE mine (a INT)",
+                           "ATTACH DATABASE 'other.db' AS other", "PRAGMA foreign_keys = OFF",
+                           "SELECT 1; DELETE FROM calc", "VACUUM", "this is not SQL" ]:
+            with pytest.raises(rdb.DBError):
+                rdb.run_query(con, statement)
+        assert rdb.verify_db(con) == []
+        assert len(rdb.select_calcs(con, {})) == ncalc
+        con.close()
+
+def test_remove(tree, db):
+    add_all(db, tree)
+    con = rdb.open_db(db, readonly=False)
+    ids = [ row[0] for row in rdb.select_calcs(con, { "system": [ "methanol#water" ], "index": [ "0201", "0203" ] }) ]
+    assert rdb.remove_calcs(con, ids) == 2
+    # Only those are gone, with their files and energies
+    assert [ row[1:6] for row in rdb.select_calcs(con, { "type": [ "dimer-scans" ] }) ] == \
+        [ ( "sapt2+", "aug-cc-pvdz", "dimer-scans", "methanol#water", "0202" ),
+          ( "sapt2+(ccd)dmp2", "aug-cc-pvtz", "dimer-scans", "helium#neon", "0200" ) ]
+    assert len(rdb.select_calcs(con, {})) == ncalc - 2
+    assert con.execute("SELECT count(*) FROM file").fetchone()[0] == 3*( ncalc - 2 ) + 2
+    assert con.execute("SELECT count(*) FROM file WHERE calc_id NOT IN (SELECT id FROM calc)").fetchone()[0] == 0
+    assert con.execute("SELECT count(*) FROM energy WHERE calc_id NOT IN (SELECT id FROM calc)").fetchone()[0] == 0
+    assert rdb.verify_db(con) == []
+    # Removing them again, or nothing, changes nothing
+    assert rdb.remove_calcs(con, ids) == 0
+    assert rdb.remove_calcs(con, []) == 0
+    assert len(rdb.select_calcs(con, {})) == ncalc - 2
+    con.close()
+    # What was removed can be added again
+    summary = add_all(db, tree)
+    assert summary["added"] == 2 and summary["present"] == ncalc - 2
+
+def test_command_line_queries(tree, db, tmp_path):
+    add_all(db, tree)
+    cwd = str(tmp_path)
+    run = run_script([ "energies", "test.db", "-method", "sapt2+", "-term", "InteractionEnergy", "Exchange" ], cwd)
+    assert run.returncode == 0, run.stderr
+    lines = run.stdout.splitlines()
+    assert lines[0].split() == [ "method", "basis", "type", "system", "index", "InteractionEnergy", "Exchange" ]
+    assert len(lines) == 4
+    # The csv file gives the numbers back exactly
+    run = run_script([ "energies", "test.db", "-type", "dimer-scans", "-csv", "energies.csv" ], cwd)
+    assert run.returncode == 0, run.stderr
+    import csv
+    with open(os.path.join(cwd, "energies.csv"), newline="") as inf:
+        table = list(csv.DictReader(inf))
+    assert len(table) == 4
+    for row in table:
+        ref = reference(os.path.join(row["method"] + "-" + row["basis"], row["type"], row["system"], row["index"]))["energies"]
+        for term, value in ref.items():
+            assert float(row[term]) == value
+        assert row["Disp2 (CCD)"] == "" or "Disp2 (CCD)" in ref
+    run = run_script([ "sql", "test.db", "SELECT count(*) AS number FROM calc WHERE natom > 3" ], cwd)
+    assert run.returncode == 0 and run.stdout.split() == [ "number", "3" ]
+    run = run_script([ "sql", "test.db", "DELETE FROM calc" ], cwd)
+    assert run.returncode != 0 and "not allowed" in run.stderr and not "Traceback" in run.stderr
+
+def test_command_line_remove(tree, db, tmp_path):
+    add_all(db, tree)
+    cwd = str(tmp_path)
+    # A selection is needed, and a confirmation
+    run = run_script([ "remove", "test.db" ], cwd)
+    assert run.returncode != 0 and "select" in run.stderr
+    run = subprocess.run([ sys.executable, os.path.join(top, "results_db.py"), "remove", "test.db", "-system", "water" ],
+                         cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, input="no\n")
+    assert run.returncode == 0 and "Nothing is removed" in run.stdout
+    run = subprocess.run([ sys.executable, os.path.join(top, "results_db.py"), "remove", "test.db", "-system", "water" ],
+                         cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
+    assert run.returncode == 0 and "Nothing is removed" in run.stdout
+    con = rdb.open_db(db)
+    assert len(rdb.select_calcs(con, {})) == ncalc
+    con.close()
+    run = run_script([ "remove", "test.db", "-system", "argon", "-yes" ], cwd)
+    assert run.returncode == 0 and "nothing is removed" in run.stdout
+    size = os.path.getsize(db)
+    run = subprocess.run([ sys.executable, os.path.join(top, "results_db.py"), "remove", "test.db", "-system", "water" ],
+                         cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, input="yes\n")
+    assert run.returncode == 0 and "Removed 3 calculations" in run.stdout
+    run = run_script([ "remove", "test.db", "-method", "sapt2+", "-index", "0201", "-yes", "-compact" ], cwd)
+    assert run.returncode == 0 and "Removed 1 calculations" in run.stdout
+    assert os.path.getsize(db) < size
+    con = rdb.open_db(db)
+    assert len(rdb.select_calcs(con, {})) == ncalc - 4
+    assert rdb.verify_db(con) == []
+    con.close()

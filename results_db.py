@@ -11,7 +11,7 @@ can be queried without unpacking anything.
 The script never changes directory, and does not follow symbolic links
 below the directories it is given.'''
 
-import argparse, gzip, hashlib, json, os, pathlib, sqlite3, sys, time, zlib
+import argparse, csv, fnmatch, gzip, hashlib, json, os, pathlib, sqlite3, sys, time, zlib
 from multiprocessing import Pool, cpu_count
 # The reader of Psi4 log files
 import generate_json as gj
@@ -246,18 +246,29 @@ def read_plain_file(path:str):
 def read_calc(job:dict)->dict:
     '''Read the files of one calculation and interpret the log file.
     Returns the job with the content of the files, or with the reason
-    why there are no correct results. This is run in parallel.'''
+    why there are no correct results. This is run in parallel.
+
+    For a calculation that is in the database already the job holds,
+    under "stored", the size and checksum of its files there. The log
+    file is then interpreted only if a file on disk differs from those,
+    otherwise "unchanged" is set.'''
     inddir = job["dir"]
     index  = job["index"]
-    job["files"]  = {}
-    job["reason"] = None
-    job["notes"]  = []
+    stored = job.get("stored")
+    job["files"]     = {}
+    job["paths"]     = {}
+    job["reason"]    = None
+    job["notes"]     = []
+    job["unchanged"] = False
     logfile, msg = gj.find_log(inddir, index)
     if logfile is None:
-        if msg.startswith("No log file"):
-            job["reason"] = "no log file"
-        else:
+        if not msg.startswith("No log file"):
             job["reason"] = "both a .log and a .log.gz file"
+        elif stored is not None:
+            # The files of a calculation in the database may be gone
+            job["unchanged"] = True
+        else:
+            job["reason"] = "no log file"
         return job
     if os.path.islink(logfile):
         job["reason"] = "symbolic link, not followed"
@@ -268,6 +279,26 @@ def read_calc(job:dict)->dict:
         job["reason"] = "log file cannot be read"
         job["notes"].append(str(err))
         return job
+    # The files to store as they are on disk
+    disk  = { "log": ( logfile, logdata ) }
+    names = { "input": index + ".py" }
+    if job["calc"] == "esp":
+        names.update(esp_files)
+    for kind, name in names.items():
+        path = os.path.join(inddir, name)
+        data = read_plain_file(path)
+        if data is not None:
+            disk[kind] = ( path, data )
+    if stored is not None:
+        changed = False
+        for kind, ( path, data ) in disk.items():
+            if (not kind in stored or stored[kind][0] != len(data) or
+                stored[kind][1] != hashlib.sha256(data).digest()):
+                changed = True
+        if not changed:
+            job["unchanged"] = True
+            return job
+
     results, msgs = gj.read_psi4_log(logfile, job["lot"], job["calc"], job["compounds"],
                                      job["monoq"], index, job["system"],
                                      lines=gj.log_lines(logdata))
@@ -277,17 +308,10 @@ def read_calc(job:dict)->dict:
         return job
     text = gj.json_text(results)
     job["results"] = results
-    job["files"]["log"]     = ( os.path.basename(logfile), logdata )
+    for kind, ( path, data ) in disk.items():
+        job["files"][kind] = ( os.path.basename(path), data )
+        job["paths"][kind] = path
     job["files"]["results"] = ( results_json, text.encode("utf-8") )
-    inpname = index + ".py"
-    inpdata = read_plain_file(os.path.join(inddir, inpname))
-    if inpdata is not None:
-        job["files"]["input"] = ( inpname, inpdata )
-    if job["calc"] == "esp":
-        for kind, name in esp_files.items():
-            data = read_plain_file(os.path.join(inddir, name))
-            if data is not None:
-                job["files"][kind] = ( name, data )
 
     # Compare to a results.json file that is there already
     resjson = os.path.join(inddir, results_json)
@@ -358,6 +382,11 @@ class Writer:
         for calc_id, name, data in pending:
             self.insert_file(calc_id, kind, name, data)
 
+    def remove(self, method:str, basis:str, job:dict):
+        '''Remove the calculation of a job, to replace it.'''
+        self.con.execute("DELETE FROM calc WHERE method = ? AND basis = ? AND calctype = ? AND system = ? AND idx = ?",
+                         ( method, basis, job["calctype"], job["system"], job["index"] ))
+
     def add(self, method:str, basis:str, job:dict):
         results = job["results"]
         natom   = sum([ len(mol["atoms"]) for mol in results["mols"] ])
@@ -383,19 +412,84 @@ class Writer:
         for kind in list(self.pending.keys()):
             self.train(kind)
 
+def remove_stored_files(con, zs:Zstd, method:str, basis:str, stored:list):
+    '''Delete the files on disk of calculations that were stored in the
+    database. stored is a list of ( calctype, system, index, paths ),
+    with in paths the file for each kind that was stored. Each file is
+    read back from the database, which checks its checksum, and compared
+    to the file on disk first. Returns the number of files that were
+    deleted and a list of problems. Nothing is deleted if any file
+    does not pass.'''
+    dicts    = Dictionaries(con, zs)
+    todo     = []
+    problems = []
+    for calctype, system, index, paths in stored:
+        row = con.execute("SELECT id FROM calc WHERE method = ? AND basis = ? AND calctype = ? AND system = ? AND idx = ?",
+                          ( method, basis, calctype, system, index )).fetchone()
+        for kind, path in paths.items():
+            if row is None:
+                problems.append("%s: the calculation is not in the database" % path)
+                continue
+            try:
+                name, content = read_file(con, dicts, row[0], kind)
+            except DBError as err:
+                problems.append("%s: %s" % ( path, str(err) ))
+                continue
+            if name is None:
+                problems.append("%s: not in the database" % path)
+                continue
+            if os.path.islink(path):
+                problems.append("%s: is a symbolic link now" % path)
+                continue
+            try:
+                if kind == "log":
+                    data = gj.read_log_bytes(path)
+                else:
+                    with open(path, "rb") as inf:
+                        data = inf.read()
+            except (OSError, EOFError, zlib.error) as err:
+                problems.append("%s: cannot be read again (%s)" % ( path, str(err) ))
+                continue
+            if data != content:
+                problems.append("%s: differs from what is in the database" % path)
+                continue
+            todo.append(path)
+    if len(problems) > 0:
+        return 0, problems
+    nremoved = 0
+    for path in todo:
+        try:
+            os.remove(path)
+            nremoved += 1
+        except OSError as err:
+            problems.append("%s: cannot be deleted (%s)" % ( path, str(err) ))
+    return nremoved, problems
+
 def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
-              level:int=default_level, ncore:int=1, write_json:bool=False)->dict:
+              level:int=default_level, ncore:int=1, write_json:bool=False,
+              update:bool=False, remove_files:bool=False)->dict:
     '''Add the correct calculations below the directory method-basis in
     topdir to the database, in one transaction.
 
     monoq holds charge, multiplicity and number of atoms of the
     compounds; by default it is taken from alexandria.json.
 
+    With update, a calculation that is in the database is replaced if
+    its log file, input script or ESP files on disk differ from those in
+    the database, provided that the log file is correct.
+
+    With remove_files the files on disk that were stored (log file,
+    input script and ESP files, not results.json) are deleted afterwards,
+    see remove_stored_files.
+
     Returns a dictionary with the number of calculations that were
-    added ("added") and present already ("present"), the number of files
-    written with write_json ("json"), and lists of ( reason, directory,
-    details ) for calculations that were skipped ("skipped") and of
-    ( note, directory ) for remarks on those that were added ("notes").'''
+    added ("added"), replaced ("updated") and present already
+    ("present"), the number of files written with write_json ("json")
+    and deleted with remove_files ("removed"), and lists of ( reason,
+    directory, details ) for calculations that were skipped ("skipped"),
+    of ( note, directory ) for remarks on those that were added
+    ("notes"), and of the problems that kept remove_files from deleting
+    files ("remove_problems").'''
     lot  = method + "-" + basis
     root = os.path.join(os.path.abspath(topdir), lot)
     if not os.path.isdir(root):
@@ -405,9 +499,17 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
             monoq = gj.get_monoq()
         except ImportError as err:
             raise DBError("Adding calculations needs the Python modules of ACT-utilities (%s)" % str(err))
-    summary = { "added": 0, "present": 0, "json": 0, "skipped": [], "notes": [] }
-    present = set(con.execute("SELECT calctype, system, idx FROM calc WHERE method = ? AND basis = ?",
-                              ( method, basis )))
+    summary = { "added": 0, "updated": 0, "present": 0, "json": 0, "removed": 0,
+                "skipped": [], "notes": [], "remove_problems": [] }
+    present = {}
+    for calctype, system, index in con.execute("SELECT calctype, system, idx FROM calc WHERE method = ? AND basis = ?",
+                                               ( method, basis )):
+        present[( calctype, system, index )] = {}
+    if update:
+        for calctype, system, index, kind, size, sha256 in con.execute(
+                "SELECT calctype, system, idx, kind, size, sha256 FROM calc JOIN file ON calc.id = calc_id WHERE method = ? AND basis = ?",
+                ( method, basis )):
+            present[( calctype, system, index )][kind] = ( size, sha256 )
     # Collect the calculations
     jobs  = []
     links = []
@@ -432,19 +534,23 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
                     continue
                 mymonoq = { cc: monoq[cc] for cc in compounds }
                 for index in indices:
+                    job = { "dir": os.path.join(sysdir, index), "lot": lot,
+                            "calctype": calctype, "calc": calc, "system": system,
+                            "index": index, "compounds": compounds,
+                            "monoq": mymonoq, "write_json": write_json }
                     if ( calctype, system, index ) in present:
-                        summary["present"] += 1
-                        continue
-                    jobs.append({ "dir": os.path.join(sysdir, index), "lot": lot,
-                                  "calctype": calctype, "calc": calc, "system": system,
-                                  "index": index, "compounds": compounds,
-                                  "monoq": mymonoq, "write_json": write_json })
+                        if not update:
+                            summary["present"] += 1
+                            continue
+                        job["stored"] = present[( calctype, system, index )]
+                    jobs.append(job)
     for reason, path in links:
         summary["skipped"].append(( reason, path, [] ))
 
     zs      = Zstd()
     nworker = min(ncore, cpu_count(), len(jobs))
     pool    = None
+    stored  = []
     con.execute("BEGIN IMMEDIATE")
     try:
         writer = Writer(con, zs, level)
@@ -454,11 +560,23 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
         else:
             calcs_read = map(read_calc, jobs)
         for job in calcs_read:
-            if job["reason"] is not None:
-                summary["skipped"].append(( job["reason"], job["dir"], job["notes"] ))
+            replace = job.get("stored") is not None
+            if job["unchanged"]:
+                summary["present"] += 1
                 continue
+            if job["reason"] is not None:
+                reason = job["reason"]
+                if replace:
+                    reason += ", the calculation in the database is kept"
+                summary["skipped"].append(( reason, job["dir"], job["notes"] ))
+                continue
+            if replace:
+                writer.remove(method, basis, job)
+                summary["updated"] += 1
+            else:
+                summary["added"] += 1
             writer.add(method, basis, job)
-            summary["added"] += 1
+            stored.append(( job["calctype"], job["system"], job["index"], job["paths"] ))
             if job.get("wrote_json", False):
                 summary["json"] += 1
             if not "input" in job["files"]:
@@ -478,6 +596,8 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
         if pool:
             pool.terminate()
             pool.join()
+    if remove_files:
+        summary["removed"], summary["remove_problems"] = remove_stored_files(con, zs, method, basis, stored)
     return summary
 
 # ----------------------------------------------------------------------
@@ -542,6 +662,86 @@ def count_calcs(con, sel:dict)->list:
     return con.execute("SELECT method, basis, calctype, system, count(*) FROM calc" + where +
                        " GROUP BY method, basis, calctype, system" +
                        " ORDER BY method, basis, calctype, system", params).fetchall()
+
+# ----------------------------------------------------------------------
+# Queries and removal
+# ----------------------------------------------------------------------
+
+def energy_table(con, sel:dict, terms:list=None):
+    '''The energies of the selected calculations. Returns the names of
+    the energy terms and, for each calculation that has at least one of
+    them, a tuple of method, basis, calctype, system, index and the list
+    of its energies in the order of the terms, with None for a term the
+    calculation does not have. terms selects the terms and their order,
+    wildcards are allowed; by default all terms of the selection are
+    given in the order in which they were first stored.'''
+    calcs = select_calcs(con, sel)
+    where, params = selection_where(con, sel)
+    inner = "(SELECT id FROM calc" + where + ")"
+    found = con.execute("SELECT DISTINCT term.id, term.name FROM energy JOIN term ON term.id = term_id " +
+                        "WHERE calc_id IN " + inner + " ORDER BY term.id", params).fetchall()
+    if terms:
+        chosen = []
+        for pattern in terms:
+            for tid, name in found:
+                if fnmatch.fnmatchcase(name, pattern) and not ( tid, name ) in chosen:
+                    chosen.append(( tid, name ))
+        found = chosen
+    column = { tid: i for i, ( tid, name ) in enumerate(found) }
+    values = {}
+    for calc_id, term_id, value in con.execute("SELECT calc_id, term_id, value FROM energy WHERE calc_id IN " + inner, params):
+        if term_id in column:
+            if not calc_id in values:
+                values[calc_id] = [ None ]*len(found)
+            values[calc_id][column[term_id]] = value
+    rows = []
+    for row in calcs:
+        if row[0] in values:
+            rows.append(( row[1], row[2], row[3], row[4], row[5], values[row[0]] ))
+    return [ name for tid, name in found ], rows
+
+def run_query(con, statement:str):
+    '''Run one SQL statement that only reads. Returns the names of
+    the columns and the rows. Anything but reading is refused.'''
+    allowed = [ sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
+                getattr(sqlite3, "SQLITE_RECURSIVE", 33) ]
+    def authorizer(action, arg1, arg2, dbname, source):
+        if action in allowed:
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+    con.set_authorizer(authorizer)
+    try:
+        cur    = con.execute(statement)
+        header = []
+        if cur.description:
+            header = [ d[0] for d in cur.description ]
+        rows = cur.fetchall()
+    except (sqlite3.Error, sqlite3.Warning, ValueError) as err:
+        raise DBError("The query failed or is not allowed: %s" % str(err))
+    finally:
+        try:
+            con.set_authorizer(None)
+        except TypeError:
+            # Not possible before Python 3.11
+            pass
+    return header, rows
+
+def remove_calcs(con, ids:list)->int:
+    '''Remove the calculations with these identifiers, as select_calcs
+    gives them, with their files and energies, in one transaction.
+    Returns the number of calculations that were removed.'''
+    con.execute("CREATE TEMP TABLE IF NOT EXISTS remid (id INTEGER PRIMARY KEY)")
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        con.execute("DELETE FROM temp.remid")
+        con.executemany("INSERT OR IGNORE INTO temp.remid VALUES (?)", [ ( i, ) for i in ids ])
+        cur = con.execute("DELETE FROM calc WHERE id IN (SELECT id FROM temp.remid)")
+        nremoved = cur.rowcount
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    return nremoved
 
 # ----------------------------------------------------------------------
 # Getting files out and checking
@@ -668,15 +868,27 @@ def cmd_add(args):
     con = open_db(args.database, readonly=False)
     try:
         summary = add_calcs(con, args.dir, args.method, args.basis, level=args.level,
-                            ncore=args.ncore, write_json=args.write_json)
+                            ncore=args.ncore, write_json=args.write_json,
+                            update=args.update, remove_files=args.remove_files)
     finally:
         con.close()
     print("Added %d calculations from %s" % ( summary["added"],
                                              os.path.join(os.path.abspath(args.dir), args.method + "-" + args.basis) ))
+    if args.update:
+        print("Replaced %d calculations of which the files had changed" % summary["updated"])
     if summary["present"] > 0:
         print("%d calculations were in the database already" % summary["present"])
     if args.write_json:
         print("Wrote %d %s files" % ( summary["json"], results_json ))
+    if args.remove_files:
+        if len(summary["remove_problems"]) == 0:
+            print("Deleted %d files that are in the database now" % summary["removed"])
+        elif summary["removed"] == 0:
+            print("No files were deleted, since %d of them could not be checked against the database" %
+                  len(summary["remove_problems"]))
+        else:
+            print("Deleted %d files that are in the database now, %d could not be deleted" %
+                  ( summary["removed"], len(summary["remove_problems"]) ))
     for key, title in [ ( "skipped", "Skipped" ), ( "notes", "Remarks on calculations that were added" ) ]:
         count = {}
         for item in summary[key]:
@@ -685,8 +897,10 @@ def cmd_add(args):
             print("%s:" % title)
             for reason in sorted(count.keys()):
                 print("  %6d  %s" % ( count[reason], reason ))
-    if len(summary["skipped"]) + len(summary["notes"]) > 0:
+    if len(summary["skipped"]) + len(summary["notes"]) + len(summary["remove_problems"]) > 0:
         with open(args.log, "w") as outf:
+            for problem in summary["remove_problems"]:
+                outf.write("Not deleted %s\n" % problem)
             for reason, path, details in summary["skipped"]:
                 outf.write("Skipped %s: %s\n" % ( path, reason ))
                 for detail in details:
@@ -704,6 +918,90 @@ def cmd_list(args):
         print_table([ row[1:8] for row in select_calcs(con, sel) ],
                     [ "method", "basis", "type", "system", "index", "jobtype", "natom" ])
     con.close()
+
+def format_value(value)->str:
+    if value is None:
+        return "-"
+    elif isinstance(value, float):
+        return "%.12g" % value
+    elif isinstance(value, bytes):
+        return "<%d bytes>" % len(value)
+    return str(value)
+
+def write_csv(filename:str, header:list, rows:list):
+    with open(filename, "w", newline="") as outf:
+        writer = csv.writer(outf)
+        writer.writerow(header)
+        for row in rows:
+            out = []
+            for value in row:
+                if value is None:
+                    out.append("")
+                elif isinstance(value, float):
+                    # The shortest text that gives back the same number
+                    out.append(repr(value))
+                elif isinstance(value, bytes):
+                    out.append("<%d bytes>" % len(value))
+                else:
+                    out.append(value)
+            writer.writerow(out)
+
+def cmd_energies(args):
+    con = open_db(args.database)
+    terms, rows = energy_table(con, get_selection(args), args.term)
+    con.close()
+    header = [ "method", "basis", "type", "system", "index" ] + terms
+    rows   = [ list(row[:5]) + row[5] for row in rows ]
+    if args.csv:
+        write_csv(args.csv, header, rows)
+        print("Wrote the energies of %d calculations to %s" % ( len(rows), args.csv ))
+    else:
+        print_table([ [ format_value(value) for value in row ] for row in rows ], header)
+
+def cmd_sql(args):
+    con = open_db(args.database)
+    header, rows = run_query(con, args.query)
+    con.close()
+    if args.csv:
+        write_csv(args.csv, header, rows)
+        print("Wrote %d rows to %s" % ( len(rows), args.csv ))
+    else:
+        print_table([ [ format_value(value) for value in row ] for row in rows ], header)
+
+def cmd_remove(args):
+    sel = get_selection(args)
+    if not any([ sel[key] is not None for key in sel ]):
+        raise DBError("Please select what to remove, with -method, -basis, -type, -system, -index or -sel. To remove all calculations use -system '*'.")
+    con = open_db(args.database, readonly=False)
+    try:
+        calcs = select_calcs(con, sel)
+        if len(calcs) == 0:
+            print("No calculations match the selection, nothing is removed")
+            return
+        count = {}
+        for row in calcs:
+            key = ( row[1], row[2], row[3] )
+            if not key in count:
+                count[key] = [ set(), 0 ]
+            count[key][0].add(row[4])
+            count[key][1] += 1
+        print_table([ key + ( len(count[key][0]), count[key][1] ) for key in sorted(count.keys()) ],
+                    [ "method", "basis", "type", "systems", "calculations" ])
+        if not args.yes:
+            try:
+                answer = input("Remove these %d calculations from %s? (yes/no) " % ( len(calcs), args.database ))
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() != "yes":
+                print("Nothing is removed")
+                return
+        nremoved = remove_calcs(con, [ row[0] for row in calcs ])
+        print("Removed %d calculations from %s" % ( nremoved, args.database ))
+        if args.compact:
+            con.execute("VACUUM")
+            print("Compacted the database")
+    finally:
+        con.close()
 
 def cmd_info(args):
     con  = open_db(args.database)
@@ -778,12 +1076,14 @@ def parse_args():
     p.set_defaults(func=cmd_create)
 
     p = sub.add_parser("add", help="Read Psi4 log files and add the correct calculations",
-                       description="Read the Psi4 log files below the directory METHOD-BASIS and add the calculations that are correct and complete to the database. Calculations that are in the database already are skipped. No file on disk is changed, unless -write_json is given.")
+                       description="Read the Psi4 log files below the directory METHOD-BASIS and add the calculations that are correct and complete to the database. Calculations that are in the database already are skipped, unless -update is given. No file on disk is changed, unless -write_json or -remove_files is given.")
     p.add_argument("database", metavar="DATABASE", help="The database")
     p.add_argument("-method", "--method", help="QM method", type=str, required=True)
     p.add_argument("-basis", "--basis", help="Basis set, including -fc for frozen core calculations", type=str, required=True)
     p.add_argument("-dir", "--dir", help="Directory in which the directory METHOD-BASIS is, default the current directory", type=str, default=".")
     p.add_argument("-write_json", "--write_json", help="Write %s in the directory of each calculation that is added as well, as generate_json.py does" % results_json, action="store_true")
+    p.add_argument("-update", "--update", help="Replace a calculation that is in the database if its log file, input script or ESP files on disk differ from those in the database, provided that the log file is correct", action="store_true")
+    p.add_argument("-remove_files", "--remove_files", help="Delete the log file, the input script and the ESP files of the calculations that were added from disk. Each file is first read back from the database and compared to the file on disk, and nothing is deleted if any of them differs. Other files, like %s, and the directories are left." % results_json, action="store_true")
     p.add_argument("-level", "--level", help="Compression level of zstd, default %d" % default_level, type=int, default=default_level)
     p.add_argument("-ncore", "--ncore", help="Number of cores to read log files with, default %d" % default_ncore, type=int, default=default_ncore)
     deflog = "results_db.log"
@@ -795,6 +1095,29 @@ def parse_args():
     add_selection_args(p)
     p.add_argument("-count", "--count", help="Print the number of calculations per system", action="store_true")
     p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("energies", help="Table of energies of calculations",
+                       description="Print the energies of the selected calculations, one line per calculation and one column per energy term. They are as in %s: Hartree in Psi4 calculations." % results_json)
+    p.add_argument("database", metavar="DATABASE", help="The database")
+    add_selection_args(p)
+    p.add_argument("-term", "--term", nargs="+", help="Energy term(s) to print, e.g. InteractionEnergy, in this order. Wildcards are allowed if you quote them. Default all terms.", type=str, default=None)
+    p.add_argument("-csv", "--csv", help="Write the table to this file in csv format instead of to the screen", type=str, default=None)
+    p.set_defaults(func=cmd_energies)
+
+    p = sub.add_parser("sql", help="Run an SQL query that reads from the database",
+                       description="Run one SQL SELECT statement on the database. The tables are calc (id, method, basis, calctype, system, idx, jobtype, natom, added), energy (calc_id, term_id, value), term (id, name), file (calc_id, kind, name, size, ...), dict and meta. Statements that change anything are refused.")
+    p.add_argument("database", metavar="DATABASE", help="The database")
+    p.add_argument("query", metavar="QUERY", help="The query, in quotes")
+    p.add_argument("-csv", "--csv", help="Write the result to this file in csv format instead of to the screen", type=str, default=None)
+    p.set_defaults(func=cmd_sql)
+
+    p = sub.add_parser("remove", help="Remove calculations from a database",
+                       description="Remove the selected calculations with their files and energies from the database, after showing how many there are and asking for confirmation. Files on disk are not touched.")
+    p.add_argument("database", metavar="DATABASE", help="The database")
+    add_selection_args(p)
+    p.add_argument("-yes", "--yes", help="Do not ask for confirmation", action="store_true")
+    p.add_argument("-compact", "--compact", help="Rewrite the database file afterwards to make it smaller. Without this the space is reused by calculations that are added later.", action="store_true")
+    p.set_defaults(func=cmd_remove)
 
     p = sub.add_parser("info", help="Summary of the content of a database")
     p.add_argument("database", metavar="DATABASE", help="The database")
