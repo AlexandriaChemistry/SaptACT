@@ -290,8 +290,9 @@ class Psi4Files:
                     logf.write(f"Inconsistent number of atoms for {molnames[k]}. There are {len(elements)} elements, offset = {offset}, natom = {natom}. len(self.MD[{k}].atoms) = {len(self.MD[k].atoms)}\n" )
                     self.status = Psi4Error.InconsistentNumberOfAtoms
                 else:
-                    # Note that atom numbers from zero, but MolDict from 1
-                    myexp.add_atom(elements[offset+atom], obtype, offset+atom,
+                    # The atom id starts from one, as it does in the bonds and
+                    # fragments, and in the other programs writing molprop files
+                    myexp.add_atom(elements[offset+atom], obtype, offset+atom+1,
                                    "Angstrom",
                                    coords[atom][0], coords[atom][1], coords[atom][2],
                                    "Hartree/Bohr",
