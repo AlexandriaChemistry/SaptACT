@@ -2,12 +2,33 @@
 
 import argparse, copy, os, glob, math, shutil, sys
 import random as rnd
+from pathlib import Path
+# From ACT-utilities
 from get_csv_rows import *
-from diatomics import get_diatomics
 import elements as elements
+from mol_csv_api import Molecules
+# Local code
+from diatomics import get_diatomics
+from generate_vdw_surface_grid import (
+    DEFAULT_MIN_POINT_DISTANCE,
+    DEFAULT_POINT_DENSITY,
+    estimate_shell_area_angstrom2,
+    generate_shell_points,
+    get_vdw_radii as get_vdw_radii_angstrom,
+    write_area_xvg,
+    write_combined_grid,
+    write_molecule_pdb,
+    write_scaled_vdwradii,
+    write_surface_pdb,
+    write_xyz_points,
+)
 
 BOHR    = 0.529177
 psi4ACT = os.getcwd()
+VDW_RADII_FILES = {
+    "gromacs": "vdwradii.dat",
+    "gaussian": "vdwradii_gauss.dat",
+}
 
 special_basis = { "aug-cc-pvtz": { "K": "def2-TZVPP", "Ca": "def2-TZVPP", "Rb": "def2-TZVPP", "Cs": "def2-TZVPP",
                                    "I": "aug-cc-pvtz-pp", "Kr": "aug-cc-pwcvtz-pp", "Xe": "aug-cc-pwcvtz-pp" },
@@ -19,6 +40,27 @@ special_basis = { "aug-cc-pvtz": { "K": "def2-TZVPP", "Ca": "def2-TZVPP", "Rb": 
                   "6-311G": { "I": "koko" }
               }
 
+basis_aliases = {
+    "aug-cc-pvtz_gauss": "aug-cc-pvtz",
+}
+
+for alias, canonical in basis_aliases.items():
+    if canonical in special_basis and alias not in special_basis:
+        special_basis[alias] = special_basis[canonical]
+
+
+def canonical_basis_name(basis:str)->str:
+    if basis is None:
+        return basis
+    return basis_aliases.get(basis.lower(), basis)
+
+
+def atomization_lot(method:str, basis:str, elem:str)->str:
+    basis_name = canonical_basis_name(basis)
+    if basis_name in special_basis and elem in special_basis[basis_name]:
+        basis_name = special_basis[basis_name][elem]
+    return f"{method}/{basis_name}"
+
 def make_form(elem:str, charge:int)->str:
     form = elem
     if 0 > charge:
@@ -26,12 +68,6 @@ def make_form(elem:str, charge:int)->str:
     elif 0 < charge:
         form += str(charge) + "+"
     return form
-
-def get_monoq()->dict:
-    monoq  = {}
-    for line in get_csv_rows(psi4ACT+"/data/monomer_charge.csv", 4, delim=","):
-        monoq[line[0]] = { "charge": int(line[1]), "mult": int(line[2]), "natom": int(line[3]) }
-    return monoq
 
 def get_vdwradii(vdwr = "data/vdwradii.dat")->dict:
     vdwdict = {}
@@ -48,9 +84,13 @@ def get_vdwradii(vdwr = "data/vdwradii.dat")->dict:
                         print("Invalid line '%s' in %s" % ( line.strip(), vdwr ))
     return vdwdict
 
-def get_dimer_selection(selection:str)->list:
-    monoq  = get_monoq()
-    print("Read monomer data for %d compounds" % len(monoq.keys()))
+
+def get_vdwradii_path(root:str, radii_set:str="gromacs")->Path:
+    if radii_set not in VDW_RADII_FILES:
+        raise ValueError("Unknown vdW radii set '%s'" % radii_set)
+    return Path(root) / "data" / VDW_RADII_FILES[radii_set]
+
+def get_dimer_selection(selection:str, act_mols:Molecules)->list:
     dimers = []
     for line in get_csv_rows(selection, 2, delim="#"):
         mon1 = line[0]
@@ -58,25 +98,29 @@ def get_dimer_selection(selection:str)->list:
         # Check for ACT formatted files
         if mon2.find("|") > 0:
             mon2 = mon2.split("|")[0]
-        if mon1 in monoq and mon2 in monoq:
-            dimers.append({ "mon1": mon1, "q1": monoq[mon1]["charge"], "m1": monoq[mon1]["mult"], "nat1": monoq[mon1]["natom"],
-                            "mon2": mon2, "q2": monoq[mon2]["charge"], "m2": monoq[mon1]["mult"], "nat2": monoq[mon2]["natom"],
+        mq1 = act_mols.find_mol(mon1)
+        if not mq1:
+            print(f"'{mon1}' not found in alexandria.json")
+        mq2 = act_mols.find_mol(mon2)
+        if not mq2:
+            print(f"'{mon2}' not found in alexandria.json")
+        if mq1 and mq2:
+            dimers.append({ "mon1": mon1, "q1": mq1.charge, "m1": mq1.mult, "nat1": mq1.natom,
+                            "mon2": mon2, "q2": mq2.charge, "m2": mq2.mult, "nat2": mq2.natom,
                             "pair": ("%s#%s" % (mon1, mon2))})
-        else:
-            print("Either '%s' or '%s' missing from the data/monomer_charge.csv file" % ( mon1, mon2 ))
     return dimers
 
-def get_monomer_selection(selection:str)->list:
-    monoq    = get_monoq()
+def get_monomer_selection(selection:str, act_mols:Molecules)->list:
     monomers = []
     for line in get_csv_rows(selection, 1):
         mon1 = line[0]
         q1   = 0
         m1   = 1
-        if mon1 in monoq:
-            monomers.append({ "mon1": mon1, "q1": monoq[mon1]["charge"], "m1": monoq[mon1]["mult"], "nat1": monoq[mon1]["natom"]})
+        mq1 = act_mols.find_mol(mon1)
+        if mq1:
+            monomers.append({ "mon1": mon1, "q1": mq1.charge, "m1": mq1.mult, "nat1": mq1.natom})
         else:
-            print("%s missing from the data/monomer_charge.csv file" % ( mon1 ))
+            print("%s missing from the alexandria.json file" % ( mon1 ))
     return monomers
 
 def get_xyz(basename:str, resetCOM:bool, atomprops:dict):
@@ -117,15 +161,6 @@ def get_xyz(basename:str, resetCOM:bool, atomprops:dict):
         return elem, coords
     sys.exit("Cannot interpret %s" % xyz)
     return None, None
-
-def update_vdwradii(factor:float):
-    # get vdw radii
-    vdw = "vdwradii.dat"
-    vdw_dict = get_vdwradii(vdw)
-    # replace all occurrences of the required string
-    with open(vdw, "w") as outf:
-        for i in vdw_dict:
-            outf.write("??? %s %g\n" % (i, vdw_dict[i]*factor) )
 
 def orient(labels:list, coords:list, alpha:float, beta:float, gamma:float):
     # The rotation matrix, Maple output
@@ -236,9 +271,14 @@ def get_monomers(root:str, userfile:str, mon1:str, nat1:int, mon2:str, nat2:int)
             if line.find("ATOM") >= 0 or line.find("HETATM") >= 0:
                 words = line.split()
                 try:
-                    x = float(line[30:38].strip())
-                    y = float(line[38:46].strip())
-                    z = float(line[46:54].strip())
+                    if len(words) >= 8 and words[3].startswith("WW"):
+                        x = float(words[5])
+                        y = float(words[6])
+                        z = float(words[7])
+                    else:
+                        x = float(line[30:38].strip())
+                        y = float(line[38:46].strip())
+                        z = float(line[46:54].strip())
 
                     coord  = [ x, y, z ]
                     elem   = words[2]
@@ -259,69 +299,6 @@ def get_monomers(root:str, userfile:str, mon1:str, nat1:int, mon2:str, nat2:int)
     else:
         print("len(label) = %d len(xyz) = %d trying to get_monomers from %s" % ( len(label), len(xyz), pdbfile ) )
         return None, None, None, None
-
-def extract_grid_points_pdb(surface_files:list):
-    x_values = []
-    y_values = []
-    z_values = []
-    for surface_file_path in surface_files:
-        print(surface_file_path)
-        if os.path.isfile(surface_file_path):
-            inFileStream = open(surface_file_path, 'r')
-            for line in inFileStream:
-                if (len(line.split()) == 10):
-                    Atom, number1, dot, dot, number2, x, y, z, number3, number4 = line.split()
-                    if Atom == "ATOM":
-                        try:
-                            x=float(x)
-                            y=float(y)
-                            z=float(z)
-                            x_values.append(x)
-                            y_values.append(y)
-                            z_values.append(z)
-                        except:
-                            continue
-            inFileStream.close()
-        else:
-            print("{0} is not available.".format(surface_file))	        
-    return x_values, y_values, z_values
-    
-def write_grid_points(x, y, z, labels:list, coords: list):
-  x_grid = []
-  y_grid = []
-  z_grid = []	
-
-  output_file = "grid.dat"
-  output = open(output_file, 'w')
-  
-  # atom coordinates
-  for value in range(len(labels)):
-    output.write("{0} {1} {2}\n".format(coords[value][0], coords[value][1], coords[value][2])) 
-    x_grid.append(coords[value][0])
-    y_grid.append(coords[value][1])
-    z_grid.append(coords[value][2])
-
-  # grid points
-  for value in range(len(x)):
-    output.write("{0} {1} {2}\n".format(x[value],y[value],z[value]))
-    x_grid.append(x[value])
-    y_grid.append(y[value])
-    z_grid.append(z[value])
-  output.close()  
-  
-  # this writes grid.xyz that can be opened in e.g. pymol
-  if False:
-      output_file = "grid.xyz"
-      output = open(output_file, 'w')
-      output.write("{0}\n".format(len(x_grid)))
-      output.write("grid\n")
-      for value in range(len(x_values)):
-          output.write("H   {0} {1} {2}\n".format(x_values[value],y_values[value],z_values[value]))
-
-      for value in range(len(x)):
-          output.write("H   {0} {1} {2}\n".format(x[value],y[value],z[value]))
-      output.close() 
-  return x_grid, y_grid, z_grid   
 
 def next_idir(idir:int):
     my_idir = ("%04d" % idir)
@@ -345,20 +322,27 @@ class Psi4jobs:
         self.scratch     = args.scratch_dir
         self.optimize    = args.optimize
         self.esp         = args.esp
+        self.fixed_geometry = args.fixed_geometry
         self.frequency   = args.frequency
         self.nconf       = args.nconf
-        self.gromacs     = args.gromacs
+        self.userfile_list = args.userfile_list
         self.root        = os.getcwd()
         self.verbose     = args.verbose
         self.vdw0        = args.vdw0
         self.nlayer      = args.nlayer
         self.dlayer      = args.layer
+        self.vdw_radii_set     = args.vdw_radii_set
+        self.point_density      = args.point_density
+        self.min_point_distance = args.min_point_distance
 
     def set_method(self, method):
         self.method = method
         
     def set_basis(self, basis):
         self.basis = basis
+
+    def get_vdwradii_path(self)->Path:
+        return get_vdwradii_path(self.root, self.vdw_radii_set)
         
     def lot(self)->str:
         lot = self.method+"-"+self.basis
@@ -377,34 +361,160 @@ class Psi4jobs:
             os.chmod(job, 0o755)
             # TODO: Check for path
             os.system("./%s 2>&1 output.dat &" % job)
-    
+
+    def write_job_runtime_setup(self, outf):
+        outf.write("submit_dir = Path(os.environ.get('SLURM_SUBMIT_DIR', Path(__file__).resolve().parent)).resolve()\n")
+        if self.scratch is not None:
+            outf.write("requested_scratch_root = Path(%r)\n" % self.scratch)
+        else:
+            outf.write("requested_scratch_root = None\n")
+        outf.write("""def scratch_root_candidates():
+    candidates = []
+    if requested_scratch_root is not None:
+        candidates.append(requested_scratch_root)
+    for env_name in ["SLURM_TMPDIR", "LOCAL_SCRATCH", "SCRATCH"]:
+        raw = os.environ.get(env_name)
+        if raw:
+            candidates.append(Path(raw))
+    username = os.environ.get("USER") or os.environ.get("LOGNAME")
+    if username:
+        candidates.append(Path("/scratch") / username)
+    candidates.append(Path("/scratch"))
+    for env_name in ["PDC_TMP", "TMPDIR", "TMP", "TEMP"]:
+        raw = os.environ.get(env_name)
+        if raw:
+            candidates.append(Path(raw))
+    if username:
+        candidates.append(Path("/tmp") / username)
+    candidates.append(Path("/tmp"))
+
+    seen = set()
+    for candidate in candidates:
+        key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        yield candidate
+
+def pick_scratch_parent():
+    for candidate in scratch_root_candidates():
+        try:
+            scratch_parent = candidate / "psi4_act"
+            scratch_parent.mkdir(parents=True, exist_ok=True)
+            probe_dir = Path(tempfile.mkdtemp(prefix="psi4act-probe-", dir=str(scratch_parent)))
+            probe_dir.rmdir()
+            return scratch_parent.resolve()
+        except OSError as err:
+            print("Skipping scratch candidate %s: %s" % (candidate, err), file=sys.stderr)
+            continue
+    print("No writable scratch directory found; running in %s" % submit_dir, file=sys.stderr)
+    return None
+
+scratch_parent = pick_scratch_parent()
+use_local_scratch = scratch_parent is not None
+job_tag = Path(sys.argv[0]).stem or "psi4job"
+if use_local_scratch:
+    workdir = Path(tempfile.mkdtemp(prefix=job_tag + "-", dir=str(scratch_parent)))
+else:
+    workdir = submit_dir
+
+def copy_entry(src: Path, dst: Path):
+    if src.is_dir():
+        if dst.exists() and not dst.is_dir():
+            dst.unlink()
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+    else:
+        if dst.exists() and dst.is_dir():
+            shutil.rmtree(dst)
+        shutil.copy2(src, dst)
+
+def copy_results_back():
+    if not use_local_scratch:
+        return
+    try:
+        psi4.core.close_outfile()
+    except Exception:
+        pass
+    for item in workdir.iterdir():
+        if item.name == "psi4_scratch":
+            continue
+        copy_entry(item, submit_dir / item.name)
+
+def cleanup_local_scratch():
+    if not use_local_scratch:
+        return
+    try:
+        copy_results_back()
+    finally:
+        os.chdir(submit_dir)
+        shutil.rmtree(workdir, ignore_errors=True)
+
+if use_local_scratch:
+    for basis_file in submit_dir.glob("*.gbs"):
+        shutil.copy2(basis_file, workdir / basis_file.name)
+atexit.register(cleanup_local_scratch)
+os.chdir(workdir)
+if use_local_scratch:
+    psi4_scratch = workdir / "psi4_scratch"
+    psi4_scratch.mkdir(exist_ok=True)
+else:
+    psi4_scratch = workdir
+""")
+
     def write_job_header(self, outf, outfile:str, mult:int):
         outf.write("#!/usr/bin/env python3\n")
         outf.write("#SBATCH -t %d:00:00\n" % self.hours)
         outf.write("#SBATCH -c %d\n" % self.ncores)
         sn = "SNIC_RESOURCE"
         if sn in os.environ:
-            outf.write("#SBATCH -A naiss2024-3-13\n")
+            outf.write("#SBATCH -A naiss2025-3-3\n")
             if os.environ[sn] == "dardel":
                 outf.write("#SBATCH -p shared\n")
         else:
             outf.write("#SBATCH -p CLUSTER,CLUSTER-AMD\n")
-        outf.write("import os, sys\n")
+        outf.write("import atexit\n")
+        outf.write("import os, shutil, sys, tempfile\n")
+        outf.write("from pathlib import Path\n")
+        self.write_job_runtime_setup(outf)
         outf.write("import numpy as np\n")
         outf.write("import psi4 as psi4\n")
+        if self.esp:
+            outf.write("def find_psi4act_root():\n")
+            outf.write("    for candidate in (submit_dir, *submit_dir.parents):\n")
+            outf.write("        if (candidate / 'generate_vdw_surface_grid.py').is_file() and (candidate / 'data').is_dir():\n")
+            outf.write("            return candidate\n")
+            outf.write("    raise FileNotFoundError('Could not locate the SaptACT root from %s' % submit_dir)\n")
+            outf.write("psi4act_root = find_psi4act_root()\n")
+            outf.write("sys.path.insert(0, str(psi4act_root))\n")
+            outf.write("from generate_vdw_surface_grid import (\n")
+            outf.write("    estimate_shell_area_angstrom2,\n")
+            outf.write("    generate_shell_points,\n")
+            outf.write("    get_vdw_radii as get_vdw_radii_angstrom,\n")
+            outf.write("    write_area_xvg,\n")
+            outf.write("    write_combined_grid,\n")
+            outf.write("    write_molecule_pdb,\n")
+            outf.write("    write_scaled_vdwradii,\n")
+            outf.write("    write_surface_pdb,\n")
+            outf.write("    write_xyz_points,\n")
+            outf.write(")\n")
         if self.method == "MP2":
             self.write_calculate_polarizabilities(outf)
         outf.write("psi4.core.set_num_threads(%d)\n" % self.ncores)
-        p4iopt = { "cachelevel": 1, "print": 1, 'damping_percentage': 20 }
+        p4iopt = { "cachelevel": 1, "print": 1, 'damping_percentage': 20, "maxiter": 200 }
         p4sopt = { "guess": "read" }
         reference = 'rhf'
         if mult > 1:
             reference = 'rohf'
         p4sopt['reference'] = reference
+        if self.method == "MP2":
+            # MP2 multipoles should come from an MP2 OPDM, not the reference SCF density.
+            p4sopt["mp2_type"] = "df"
+            p4sopt["opdm"] = "true"
+            p4sopt["opdm_relax"] = "true"
             
         if self.frozen_core:
-            outf.write(", 'freeze_core': 'true'")
-        if self.optimize:
+            p4sopt["freeze_core"] = "true"
+        if self.optimize or self.esp:
             p4sopt["opt_coordinates"] = "cartesian"
             p4sopt["fail_on_maxiter"] = "false"
 #            p4sopt["scf_initial_accelerator"] =  "none"
@@ -427,20 +537,8 @@ class Psi4jobs:
 
         outf.write("psi4.set_memory(%.0f)\n" % (self.memory*self.ncores*1.0e6))
         outf.write("psi4_io = psi4.core.IOManager.shared_object()\n")
-        if None != self.scratch:
-            outf.write("tmpdir = \"%s\"\n" % self.scratch)
-        else:
-            outf.write("tmpdir = \"PDC_TMP\"\n")
-#            outf.write("tmpdir = \"TMPDIR\"\n")
-            outf.write("if tmpdir in os.environ:\n")
-            outf.write("    myhead,mytail = os.path.split(os.getcwd())\n")
-            outf.write("    myhead2,mytail2 = os.path.split(myhead)\n")
-            outf.write("    tmpdir = os.environ[tmpdir]+\"/\" + mytail2 + \"/\" + mytail\n")
-            outf.write("    os.makedirs(tmpdir, exist_ok=True)\n")
-            outf.write("else:\n")
-            outf.write("    tmpdir = \".\"\n")
-        outf.write("psi4_io.set_default_path(tmpdir)\n")
-        outf.write("psi4.core.set_output_file('%s', False)\n" % outfile)
+        outf.write("psi4_io.set_default_path(str(psi4_scratch))\n")
+        outf.write("psi4.core.set_output_file(str(workdir / %r), False)\n" % outfile)
 
     def gen_diatomic_scan_script(self, name:str, ai:str, aj:str, dist:float, charge:int, mult:int)->str:
         jobname = name + "-scan.py"
@@ -562,6 +660,7 @@ while (table[ib][0]-table[ia][0]) > toler:
         scandir = "diatomic-scans"
         os.makedirs(scandir, exist_ok=True)
         os.chdir(scandir)
+        scanroot = os.getcwd()
         for dim in diatomics:
             os.makedirs(dim, exist_ok=True)
             os.chdir(dim)
@@ -580,8 +679,8 @@ while (table[ib][0]-table[ia][0]) > toler:
                 self.run_one_job(job)
             else:
                 print("There is output already in %s" % os.getcwd())
-            os.chdir("..")
-        os.chdir("../..")
+            os.chdir(scanroot)
+        os.chdir(self.root)
 
     def run_atoms(self):
         lot = self.lot()
@@ -590,6 +689,7 @@ while (table[ib][0]-table[ia][0]) > toler:
         monomers = "atomization"
         os.makedirs(monomers, exist_ok=True)
         os.chdir(monomers)
+        atomroot = os.getcwd()
         for elem in elements.atomprops.keys():
             os.makedirs(elem, exist_ok=True)
             os.chdir(elem)
@@ -598,8 +698,8 @@ while (table[ib][0]-table[ia][0]) > toler:
                                                   elements.atomprops[elem]["charge"],
                                                   elements.atomprops[elem]["mult"], args)
                 self.run_one_job(job)
-            os.chdir("..")
-        os.chdir("../..")
+            os.chdir(atomroot)
+        os.chdir(self.root)
 
     def write_calculate_polarizabilities(self,outf):
         outf.write("def calculate_polarizabilities():\n")
@@ -623,39 +723,129 @@ while (table[ib][0]-table[ia][0]) > toler:
         outf.write("        alpha_5pt[i] = -(8.0*perturbed_dipoles[0,:,i] - 8.0*perturbed_dipoles[1,:,i] - perturbed_dipoles[2,:,i] + perturbed_dipoles[3,:,i]) / (12.0*pert)\n")
         outf.write("    return alpha_5pt\n")
     
-    def write_esp_input(self, outf):
-        if not method.strip() in [ "MP2", "ccsd(t)" ]:
-            outf.write("_, opt_wfn = psi4.optimize(\"%s\", molecule=geom, return_wfn=True)\n" % method)
-            outf.write("mydict[\"energies\"][\"energy\"], wfn = psi4.energy(\"%s\", molecule=opt_wfn.molecule(), properties_origin=[\"NUCLEAR_CHARGE\"], properties=[\"GRID_ESP\", \"DIPOLE_POLARIZABILITIES\"], return_wfn=True)\n" % method)
-            outf.write("mydict[\"polar\"] = psi4.properties(\"%s\", properties=[\"DIPOLE_POLARIZABILITIES\"])\n" % method)
+    def write_esp_grid_generation(self, outf, labels:list, molecule_expr:str):
+        scale_factors = [self.vdw0 + self.dlayer*i for i in range(self.nlayer)]
+        radii_file = VDW_RADII_FILES[self.vdw_radii_set]
+        outf.write("geom_arr = np.asarray(%s.geometry())\n" % molecule_expr)
+        outf.write("labels = %r\n" % labels)
+        outf.write("coords = []\n")
+        outf.write("for i in range(len(labels)):\n")
+        outf.write("    coords.append([geom_arr[i][0]*%f, geom_arr[i][1]*%f, geom_arr[i][2]*%f])\n" %
+                   (BOHR, BOHR, BOHR))
+        outf.write("write_molecule_pdb(\"mymol.pdb\", labels, coords)\n")
+        outf.write("scale_factors = %r\n" % scale_factors)
+        outf.write("radii_angstrom = get_vdw_radii_angstrom(psi4act_root / 'data' / %r)\n" % radii_file)
+        outf.write("all_shell_points = []\n")
+        outf.write("for distance in scale_factors:\n")
+        outf.write("    folder = \"vdW_{0}\".format(distance)\n")
+        outf.write("    surface_tag = int(distance*10)\n")
+        outf.write("    surfpdb = \"surface_%d.pdb\" % surface_tag\n")
+        outf.write("    surfacedat = \"surface_%d.dat\" % surface_tag\n")
+        outf.write("    areaxvg = \"area_%g.xvg\" % distance\n")
+        outf.write("    shell_points, candidate_counts, kept_counts, thinning_rejected, scaled_radii = generate_shell_points(\n")
+        outf.write("        symbols=labels,\n")
+        outf.write("        coords=coords,\n")
+        outf.write("        base_radii=radii_angstrom,\n")
+        outf.write("        scale_factor=distance,\n")
+        outf.write("        point_density=%g,\n" % self.point_density)
+        outf.write("        min_point_distance=%g,\n" % self.min_point_distance)
+        outf.write("    )\n")
+        outf.write("    area_angstrom2 = estimate_shell_area_angstrom2(\n")
+        outf.write("        scaled_radii=scaled_radii,\n")
+        outf.write("        candidate_counts=candidate_counts,\n")
+        outf.write("        kept_counts=kept_counts,\n")
+        outf.write("    )\n")
+        outf.write("    os.makedirs(folder, exist_ok=True)\n")
+        outf.write("    write_surface_pdb(os.path.join(folder, surfpdb), shell_points)\n")
+        outf.write("    write_xyz_points(os.path.join(folder, surfacedat), shell_points)\n")
+        outf.write("    write_molecule_pdb(os.path.join(folder, \"mymol.pdb\"), labels, coords)\n")
+        outf.write("    write_scaled_vdwradii(os.path.join(folder, \"vdwradii.dat\"), radii_angstrom, distance)\n")
+        outf.write("    write_area_xvg(os.path.join(folder, areaxvg), area_angstrom2, distance)\n")
+        outf.write("    all_shell_points.extend(shell_points)\n")
+        if self.verbose:
+            outf.write("    print(\n")
+            outf.write("        \"Generated ESP shell %.6g with %d kept points from %d candidates, %d thinning rejections, area %.6f A^2\"\n")
+            outf.write("        % (\n")
+            outf.write("            distance,\n")
+            outf.write("            len(shell_points),\n")
+            outf.write("            sum(candidate_counts),\n")
+            outf.write("            thinning_rejected,\n")
+            outf.write("            area_angstrom2,\n")
+            outf.write("        )\n")
+            outf.write("    )\n")
+        outf.write("write_combined_grid(\"grid.dat\", coords, all_shell_points)\n")
+
+    def write_esp_input(self, outf, labels:list):
+        if self.fixed_geometry:
+            self.write_esp_grid_generation(outf, labels, "geom")
+            if self.method.strip() == "MP2":
+                outf.write("mydict[\"energies\"][\"energy\"], wfn = psi4.properties(\"MP2\", molecule=geom, properties_origin=[\"NUCLEAR_CHARGE\"], properties=[\"GRID_ESP\", \"DIPOLE\", \"QUADRUPOLE\"], return_wfn=True)\n")
+                outf.write("with open(\"grid_esp.dat\", \"w\") as espout:\n")
+                outf.write("    for val in wfn.oeprop.Vvals():\n")
+                outf.write("        espout.write(\"%20.15f\\n\" % val)\n")
+            elif not self.method.strip() in [ "ccsd(t)" ]:
+                outf.write("mydict[\"energies\"][\"energy\"], wfn = psi4.energy(\"%s\", molecule=geom, properties_origin=[\"NUCLEAR_CHARGE\"], properties=[\"GRID_ESP\", \"DIPOLE_POLARIZABILITIES\"], return_wfn=True)\n" % self.method)
+                outf.write("mydict[\"polar\"] = psi4.properties(\"%s\", molecule=geom, properties=[\"DIPOLE_POLARIZABILITIES\"])\n" % self.method)
+            else:
+                outf.write("mydict[\"energies\"][\"energy\"], wfn = psi4.energy(\"%s\", molecule=geom, properties_origin=[\"NUCLEAR_CHARGE\"], properties=[\"GRID_ESP\"], return_wfn=True)\n" % self.method)
+        elif self.method.strip() == "MP2":
+            outf.write("_, opt_wfn = psi4.optimize(\"%s\", molecule=geom, return_wfn=True)\n" % self.method)
+            self.write_esp_grid_generation(outf, labels, "opt_wfn.molecule()")
+            outf.write("mydict[\"energies\"][\"energy\"], wfn = psi4.properties(\"MP2\", molecule=opt_wfn.molecule(), properties_origin=[\"NUCLEAR_CHARGE\"], properties=[\"GRID_ESP\", \"DIPOLE\", \"QUADRUPOLE\"], return_wfn=True)\n")
+            outf.write("with open(\"grid_esp.dat\", \"w\") as espout:\n")
+            outf.write("    for val in wfn.oeprop.Vvals():\n")
+            outf.write("        espout.write(\"%20.15f\\n\" % val)\n")
+        elif not self.method.strip() in [ "ccsd(t)" ]:
+            outf.write("_, opt_wfn = psi4.optimize(\"%s\", molecule=geom, return_wfn=True)\n" % self.method)
+            self.write_esp_grid_generation(outf, labels, "opt_wfn.molecule()")
+            outf.write("mydict[\"energies\"][\"energy\"], wfn = psi4.energy(\"%s\", molecule=opt_wfn.molecule(), properties_origin=[\"NUCLEAR_CHARGE\"], properties=[\"GRID_ESP\", \"DIPOLE_POLARIZABILITIES\"], return_wfn=True)\n" % self.method)
+            outf.write("mydict[\"polar\"] = psi4.properties(\"%s\", properties=[\"DIPOLE_POLARIZABILITIES\"])\n" % self.method)
         else:
-            outf.write("_, opt_wfn = psi4.optimize(\"%s\", molecule=geom, return_wfn=True)\n" % method)            
-            outf.write("mydict[\"energies\"][\"energy\"], wfn = psi4.energy(\"%s\", molecule=opt_wfn.molecule(), properties_origin=[\"NUCLEAR_CHARGE\"], properties=[\"GRID_ESP\"], return_wfn=True)\n" % method)            
-        outf.write("oeprops = psi4.core.OEProp(wfn)\n")
-        outf.write("oeprops.add(\"GRID_ESP\")\n")
-        outf.write("oeprops.add(\"MULTIPOLE(4)\")\n")
-        outf.write("oeprops.compute()\n")
+            outf.write("_, opt_wfn = psi4.optimize(\"%s\", molecule=geom, return_wfn=True)\n" % self.method)
+            self.write_esp_grid_generation(outf, labels, "opt_wfn.molecule()")
+            outf.write("mydict[\"energies\"][\"energy\"], wfn = psi4.energy(\"%s\", molecule=opt_wfn.molecule(), properties_origin=[\"NUCLEAR_CHARGE\"], properties=[\"GRID_ESP\"], return_wfn=True)\n" % self.method)
+        outf.write("geom = geom_arr\n")
+        if self.method.strip() != "MP2":
+            outf.write("oeprops = psi4.core.OEProp(wfn)\n")
+            outf.write("oeprops.add(\"GRID_ESP\")\n")
+            outf.write("oeprops.add(\"MULTIPOLE(4)\")\n")
+            outf.write("oeprops.compute()\n")
         outf.write("psi4.core.print_variables()\n")
         
     def write_esp_output(self, outf):
         outf.write("    compvars = [ \"XX\", \"XY\", \"XZ\", \"YY\", \"YZ\", \"ZZ\" ]\n")
-        outf.write("    wfnvars = wfn.variables(\"DIPOLE\")\n")
         outf.write("    qvars = [ \"X\", \"Y\", \"Z\" ]\n")
-        outf.write("    dip = wfnvars[\"DIPOLE\"]\n")
         outf.write("    mydict[\"dipole\"] = {}\n")
-        outf.write("    for m in range(3):\n")
-        outf.write("        dm = dip[m]\n")
-        outf.write("        result.write(\"DIPOLE %s %10g\\n\" % ( qvars[m], dm ))\n")
-        outf.write("        mydict[\"dipole\"][qvars[m]] = dm\n")
-        outf.write("    quad = wfnvars[\"QUADRUPOLE\"]\n")
         outf.write("    mydict[\"quadrupole\"] = {}\n")
-        outf.write("    qindex = 0\n")
-        outf.write("    for m in range(3):\n")
-        outf.write("        for n in range(m,3):\n")
-        outf.write("            qmn = quad[m][n]\n")
-        outf.write("            result.write(\"QUADRUPOLE %s %g\\n\" % ( compvars[qindex], qmn ))\n")
-        outf.write("            mydict[\"quadrupole\"][compvars[qindex]] = qmn\n")
-        outf.write("            qindex += 1\n")
+        if self.method.strip() == "MP2":
+            outf.write("    dip = np.asarray(psi4.variable(\"MP2 DIPOLE\")).reshape(-1)\n")
+            outf.write("    quad = np.asarray(psi4.variable(\"MP2 QUADRUPOLE\")).reshape(-1)\n")
+            outf.write("    for m in range(3):\n")
+            outf.write("        dm = dip[m]\n")
+            outf.write("        result.write(\"DIPOLE %s %10g\\n\" % ( qvars[m], dm ))\n")
+            outf.write("        mydict[\"dipole\"][qvars[m]] = dm\n")
+            outf.write("    qindex = 0\n")
+            outf.write("    for m in range(3):\n")
+            outf.write("        for n in range(m,3):\n")
+            outf.write("            qmn = quad[qindex]\n")
+            outf.write("            result.write(\"QUADRUPOLE %s %g\\n\" % ( compvars[qindex], qmn ))\n")
+            outf.write("            mydict[\"quadrupole\"][compvars[qindex]] = qmn\n")
+            outf.write("            qindex += 1\n")
+        else:
+            outf.write("    wfnvars = wfn.variables(\"DIPOLE\")\n")
+            outf.write("    dip = wfnvars[\"DIPOLE\"]\n")
+            outf.write("    for m in range(3):\n")
+            outf.write("        dm = dip[m]\n")
+            outf.write("        result.write(\"DIPOLE %s %10g\\n\" % ( qvars[m], dm ))\n")
+            outf.write("        mydict[\"dipole\"][qvars[m]] = dm\n")
+            outf.write("    quad = wfnvars[\"QUADRUPOLE\"]\n")
+            outf.write("    qindex = 0\n")
+            outf.write("    for m in range(3):\n")
+            outf.write("        for n in range(m,3):\n")
+            outf.write("            qmn = quad[m][n]\n")
+            outf.write("            result.write(\"QUADRUPOLE %s %g\\n\" % ( compvars[qindex], qmn ))\n")
+            outf.write("            mydict[\"quadrupole\"][compvars[qindex]] = qmn\n")
+            outf.write("            qindex += 1\n")
         if self.method.strip() != "MP2":
             outf.write("    for comp in compvars:\n")
             outf.write("        pvar    = \"DIPOLE POLARIZABILITY \" + comp\n")
@@ -676,16 +866,7 @@ while (table[ib][0]-table[ia][0]) > toler:
     def write_dimer_input(self, myname:str, remark:str,
                           q1:int, m1:int, label1:list, xyz1ori:list,
                           q2:int, m2:int, label2:list, xyz2ori:list)->str:
-        if self.esp:
-            labels = []
-            for lll in [ label1, label2 ]:
-                for l in lll:
-                    labels.append(l)
-            xyzs   = []
-            for xyz in [ xyz1ori, xyz2ori ]:
-                for xxx in xyz:
-                    xyzs.append(xxx)
-            self.create_grid(labels, xyzs)
+        remark = Path(remark).name if remark else ""
         myjob = myname + ".py"
         with open(myjob, "w") as outf:
             outfile = myname + ".log"
@@ -723,7 +904,7 @@ while (table[ib][0]-table[ia][0]) > toler:
             outf.write("mydict = {}\n")
             outf.write("mydict[\"energies\"] = {}\n")
             if len(remark) > 0:
-                outf.write("mydict[\"remark\"] = \"%s\"\n" % remark)
+                outf.write("mydict[\"remark\"] = %r\n" % remark)
             saptENER = {}
             if useSAPT:
                 outf.write("mydict[\"energies\"][\"energy\"] = psi4.energy(\"%s\")\n" % self.method)
@@ -736,7 +917,7 @@ while (table[ib][0]-table[ia][0]) > toler:
                     outf.write("mydict[\"energies\"][\"%s\"] = psi4.variable('%s')\n" % ( enm, esapt))
 
             elif self.esp:
-                self.write_esp_input(outf)
+                self.write_esp_input(outf, label1 + label2)
             elif self.optimize:
                 outf.write("try:\n")
                 outf.write("    mydict[\"energies\"][\"energy\"], wfn = psi4.gradient(\"%s\", molecule=geom, return_wfn=True)\n" % self.method)
@@ -770,16 +951,32 @@ while (table[ib][0]-table[ia][0]) > toler:
                 output = myname + ".out"
                 outf.write("with open(\"%s\", \"w\") as result:\n" % output)
                 outf.write("    result.write(\"%5d\\n\")\n" % (len(label1)))
-
-                for i in range(len(label1)):
-                    outf.write("    result.write(\" %s %s %s %s\\n\")\n" % ( label1[i], xyz1ori[i][0],
-                                                                             xyz1ori[i][1], xyz1ori[i][2] ))
+                if self.esp:
+                    for i in range(len(label1)):
+                        outf.write("    xyz = [ geom[%d][0]*%f, geom[%d][1]*%f, geom[%d][2]*%f ]\n" %
+                                   (i, BOHR, i, BOHR, i, BOHR))
+                        outf.write("    result.write(\" %s %%12.8f %%12.8f %%12.8f\\n\" %% (xyz[0], xyz[1], xyz[2]))\n" %
+                                   label1[i])
+                else:
+                    for i in range(len(label1)):
+                        outf.write("    result.write(\" %s %s %s %s\\n\")\n" % ( label1[i], xyz1ori[i][0],
+                                                                                 xyz1ori[i][1], xyz1ori[i][2] ))
                 outf.write("    result.write(\"%5d\\n\")\n" % (len(label2)))
-                for i in range(len(label2)):
-                    outf.write("    result.write(\" %s %s %s %s\\n\")\n" % ( label2[i], xyz2ori[i][0],
-                                                                             xyz2ori[i][1], xyz2ori[i][2] ))
-                # Formatting weird, sorry!
-                outf.write("    result.write(\"Energy %s %s\\n\" %s mydict[\"energies\"][\"energy\"])\n" % ( "%12.8f", remark, "%" ))
+                if self.esp:
+                    for i in range(len(label2)):
+                        ii = i + len(label1)
+                        outf.write("    xyz = [ geom[%d][0]*%f, geom[%d][1]*%f, geom[%d][2]*%f ]\n" %
+                                   (ii, BOHR, ii, BOHR, ii, BOHR))
+                        outf.write("    result.write(\" %s %%12.8f %%12.8f %%12.8f\\n\" %% (xyz[0], xyz[1], xyz[2]))\n" %
+                                   label2[i])
+                else:
+                    for i in range(len(label2)):
+                        outf.write("    result.write(\" %s %s %s %s\\n\")\n" % ( label2[i], xyz2ori[i][0],
+                                                                                 xyz2ori[i][1], xyz2ori[i][2] ))
+                if remark:
+                    outf.write("    result.write(\"Energy %12.8f %s\\n\" % (mydict[\"energies\"][\"energy\"], mydict[\"remark\"]))\n")
+                else:
+                    outf.write("    result.write(\"Energy %12.8f\\n\" % mydict[\"energies\"][\"energy\"])\n")
                 if self.esp:
                     self.write_esp_output(outf)
                 outf.write("    if None != forces and None != forces.all():\n")
@@ -790,47 +987,56 @@ while (table[ib][0]-table[ia][0]) > toler:
 
     def create_grid(self, labels:list, coords:list):
         pdb_file = "mymol.pdb"
-        with open(pdb_file, "w") as outf:
-            outf.write("MODEL  1\n")
-            for i in range(len(labels)):
-                outf.write("%6s%5d %4s%1s%3s %1s%4d%1s   %8.3f%8.3f%8.3f%6.2f%6.2f          %2s%2s\n" %
-                           ( "HETATM", i+1, labels[i], " ", "RES", 'A', 1, " ", coords[i][0], coords[i][1], coords[i][2],
-                             0.0, 0.0, labels[i], "0") )
-            outf.write("ENDMDL\n")
-        
-        vdW_value = []
-        for i in range(self.nlayer):
-            vdW_value.append(self.vdw0+self.dlayer*i)
+        write_molecule_pdb(pdb_file, labels, coords)
 
-        ndots = 200 
-        surface_files = []
-        folders = []
-        for distance in vdW_value:
+        scale_factors = [self.vdw0 + self.dlayer*i for i in range(self.nlayer)]
+        radii_angstrom = get_vdw_radii_angstrom(self.get_vdwradii_path())
+        missing = sorted({label for label in labels if label not in radii_angstrom})
+        if missing:
+            sys.exit("Missing vdW radii for: %s" % ", ".join(missing))
+
+        all_shell_points = []
+        for distance in scale_factors:
             folder = "vdW_{0}".format(distance)
-            surfpdb = ("surface_%d.pdb" % (int(distance*10) ) )
-            surface_files.append("%s/%s" % ( folder, surfpdb))
+            surface_tag = int(distance*10)
+            surfpdb = "surface_%d.pdb" % surface_tag
+            surfacedat = "surface_%d.dat" % surface_tag
+            areaxvg = "area_%g.xvg" % distance
+            shell_points, candidate_counts, kept_counts, thinning_rejected, scaled_radii = generate_shell_points(
+                symbols=labels,
+                coords=coords,
+                base_radii=radii_angstrom,
+                scale_factor=distance,
+                point_density=self.point_density,
+                min_point_distance=self.min_point_distance,
+            )
+            area_angstrom2 = estimate_shell_area_angstrom2(
+                scaled_radii=scaled_radii,
+                candidate_counts=candidate_counts,
+                kept_counts=kept_counts,
+            )
             os.makedirs(folder, exist_ok=True)
-            os.chdir(folder)
-            folders.append(folder)
-            vdwr = "vdwradii.dat"
-            os.system("cp %s/data/%s ." % ( psi4ACT, vdwr))
-            os.system("cp ../%s ." % pdb_file)
-            update_vdwradii(distance)
-            os.system('export GMXDATA=.; echo 0 | %s sasa -f %s -s %s -q %s -probe 0.001 -ndots %d -noprot -o area_%g' %
-                      ( self.gromacs, pdb_file, pdb_file, surfpdb, ndots, distance) )
-            #if False:
-            #    os.unlink(vdwr)
-            os.chdir("..")
+            write_surface_pdb(os.path.join(folder, surfpdb), shell_points)
+            write_xyz_points(os.path.join(folder, surfacedat), shell_points)
+            write_molecule_pdb(os.path.join(folder, "mymol.pdb"), labels, coords)
+            write_scaled_vdwradii(os.path.join(folder, "vdwradii.dat"), radii_angstrom, distance)
+            write_area_xvg(os.path.join(folder, areaxvg), area_angstrom2, distance)
+            all_shell_points.extend(shell_points)
+            if self.verbose:
+                print(
+                    "Generated ESP shell %.6g with %d kept points from %d candidates, %d thinning rejections, area %.6f A^2"
+                    % (
+                        distance,
+                        len(shell_points),
+                        sum(candidate_counts),
+                        thinning_rejected,
+                        area_angstrom2,
+                    )
+                )
 
-        x,y,z = extract_grid_points_pdb(surface_files)
-        x_grid, y_grid, z_grid = write_grid_points(x, y, z, labels, coords)
-        if False:
-            for sf in folders:
-                shutil.rmtree(sf)
+        write_combined_grid("grid.dat", coords, all_shell_points)
 
     def write_monomer_input(self, myname:str, q1:int, m1:int, label1:list, xyz1ori:list)->str:
-        if self.esp:
-            self.create_grid(label1, xyz1ori)
         if not label1 or len(label1) == 0:
             print("Incorrect input to write_monomer_input")
             return None
@@ -865,7 +1071,7 @@ while (table[ib][0]-table[ia][0]) > toler:
             outf.write("\"\"\")\n")
             outf.write("forces = None\n")
             if self.esp:
-                self.write_esp_input(outf)
+                self.write_esp_input(outf, label1)
             elif self.optimize:
                 outf.write("mydict[\"energies\"][\"energy\"], wfn = psi4.optimize(\"%s\", molecule=geom, return_wfn=True)\n" % self.method)
                 outf.write("geom = np.asarray(wfn.molecule().geometry())\n")
@@ -897,9 +1103,16 @@ while (table[ib][0]-table[ia][0]) > toler:
                 output = myname + ".out"
                 outf.write("with open(\"%s\", \"w\") as result:\n" % output)
                 outf.write("    result.write(\"%5d\\n\")\n" % (len(label1)))
-                for i in range(len(label1)):
-                    outf.write("    result.write(\" %s %s %s %s\\n\")\n" % ( label1[i], xyz1ori[i][0],
-                                                                             xyz1ori[i][1], xyz1ori[i][2] ))
+                if self.esp:
+                    for i in range(len(label1)):
+                        outf.write("    xyz = [ geom[%d][0]*%f, geom[%d][1]*%f, geom[%d][2]*%f ]\n" %
+                                   (i, BOHR, i, BOHR, i, BOHR))
+                        outf.write("    result.write(\" %s %%12.8f %%12.8f %%12.8f\\n\" %% (xyz[0], xyz[1], xyz[2]))\n" %
+                                   label1[i])
+                else:
+                    for i in range(len(label1)):
+                        outf.write("    result.write(\" %s %s %s %s\\n\")\n" % ( label1[i], xyz1ori[i][0],
+                                                                                 xyz1ori[i][1], xyz1ori[i][2] ))
                 outf.write("    result.write(\"Energy %12.8f\\n\" % ( mydict[\"energies\"][\"energy\"] ) )\n")
                 outf.write("    polstr = \"\"\n")
                 if self.esp:
@@ -949,6 +1162,7 @@ while (table[ib][0]-table[ia][0]) > toler:
         if os.path.exists(mydir2) and not os.path.exists(mydir):
             mydir = mydir2
         os.makedirs(mydir, exist_ok=True)
+        curdir = os.getcwd()
         os.chdir(mydir)
         if self.verbose:
             print("There are %d orientations and %d distances for %s" % ( norient, ndist, mydir ))
@@ -1034,7 +1248,7 @@ while (table[ib][0]-table[ia][0]) > toler:
                                   
                     os.chdir("..")
                     idir += 1
-        os.chdir("..")
+        os.chdir(curdir)
     
     def opt_dimer(self, dimer, userfile:str, force:bool):
         label1, xyz1, label2, xyz2 = get_monomers(self.root, userfile, dimer["mon1"], dimer["nat1"], dimer["mon2"], dimer["nat2"])
@@ -1042,9 +1256,10 @@ while (table[ib][0]-table[ia][0]) > toler:
             print("Could not read dimer file for %s#%s" % ( dimer["mon1"], dimer["mon2"] ))
             return
         if self.verbose:
-            print("Will try and optimize dimer " + dimer)
+            print("Will try and optimize dimer %s#%s" % ( dimer["mon1"], dimer["mon2"] ))
         mydir   = ( "%s#%s" % ( dimer["mon1"], dimer["mon2"] ))
         os.makedirs(mydir, exist_ok=True)
+        curdir = os.getcwd()
         os.chdir(mydir)
         output = mydir + ".xyz"
         if self.optimize and (force or not os.path.exists(output)):
@@ -1066,9 +1281,9 @@ while (table[ib][0]-table[ia][0]) > toler:
             self.run_one_job(myjob)
             os.chdir("..")
             
-        os.chdir("..")
+        os.chdir(curdir)
     
-    def run_one_monomer(self, monomer, monoq):
+    def run_one_monomer(self, monomer, act_mols):
         if len(monomer.strip()) == 0:
             print("Empty monomer name '%s'" % monomer)
             return
@@ -1079,15 +1294,16 @@ while (table[ib][0]-table[ia][0]) > toler:
             xyzs.append(monomer)
         else:
             # Check whether we have single molecule files
-            os.chdir(self.root + "/gromacs")
-            if os.path.exists(monomer):
-                os.chdir(monomer)
+            confdir = os.path.join(self.root, "gromacs", monomer)
+            if os.path.isdir(confdir):
+                os.chdir(confdir)
                 for index in glob.glob("*"):
                     xyz = f"{index}/{index}.xyz"
                     if os.path.isdir(index) and os.path.exists(xyz):
                         xyzs.append(os.path.abspath(xyz))
-                os.chdir("..")
-            os.chdir(curdir)
+                os.chdir(curdir)
+            else:
+                print("No conformations for %s in %s" % ( monomer, confdir ))
             if nconf == 0:
                 nconf = len(xyzs)
             else:
@@ -1098,9 +1314,12 @@ while (table[ib][0]-table[ia][0]) > toler:
         idir = 0
         charge = 0
         mult   = 1
-        if monomer in monoq:
-            charge = monoq[monomer]["charge"]
-            mult   = monoq[monomer]["mult"]
+        amol   = act_mols.find_mol(monomer) 
+        if amol:
+            charge = amol.charge
+            mult   = amol.mult
+        else:
+            sys.exit(f"Cannot find {monomer} in alexandria.json")
         for xyz in xyzs:
             label1, xyz1 = get_xyz(xyz, True, elements.atomprops)
             if label1 and len(label1) > 0:
@@ -1115,11 +1334,30 @@ while (table[ib][0]-table[ia][0]) > toler:
         # Back to where we started before this job
         os.chdir(curdir)
     
+    def get_user_pdbfiles(self, template:str)->list:
+        if self.userfile_list:
+            list_path = Path(self.userfile_list)
+            if not list_path.is_absolute():
+                list_path = Path(self.root) / list_path
+            pdbfiles = []
+            with list_path.open() as handle:
+                for line in handle:
+                    item = line.strip()
+                    if not item or item.startswith("#"):
+                        continue
+                    pdbfile = Path(item)
+                    if not pdbfile.is_absolute():
+                        pdbfile = Path(self.root) / pdbfile
+                    if template in pdbfile.name:
+                        pdbfiles.append(str(pdbfile))
+            return sorted(pdbfiles)
+        return sorted(glob.glob(("%s/user/%s*.pdb" % ( psi4ACT, template ))))
+
     def run_dimers(self, dimerfile:str, userfiles:bool,
-                   vdwdict:dict, force:bool):
+                   vdwdict:dict, force:bool, act_mols:Molecules):
         if not os.path.exists(dimerfile):
             sys.exit("Selection file %s does not exist" % dimerfile)
-        dimers  = get_dimer_selection(dimerfile)
+        dimers  = get_dimer_selection(dimerfile, act_mols)
         print("There are %d dimers in the selection %s" % ( len(dimers), dimerfile ))
         if self.optimize:
             scandir = "dimer-opt"
@@ -1137,7 +1375,8 @@ while (table[ib][0]-table[ia][0]) > toler:
         for d in dimers:
             if userfiles:
                 template = d["mon1"] + "#" + d["mon2"]
-                for pdbfile in glob.glob(("%s/user/%s*.pdb" % ( psi4ACT, template ))):
+                for pdbfile in self.get_user_pdbfiles(template):
+                    print(pdbfile)
                     if self.optimize or self.esp:
                         self.opt_dimer(d, pdbfile, force)
                     else:
@@ -1147,15 +1386,14 @@ while (table[ib][0]-table[ia][0]) > toler:
                     self.opt_dimer(d, "", force)
                 else:
                     self.run_one_dimer(d, "", vdwdict)
-        os.chdir("../../")
+        os.chdir(self.root)
     
-    def run_monomers(self, monomerfile:str):
+    def run_monomers(self, monomerfile:str, act_mols:Molecules):
         monomers = []
         with open(monomerfile, "r") as inf:
             for line in inf:
                 monomers.append(line.strip())
         print("There are %d monomers in the selection %s" % ( len(monomers), monomerfile ))
-        monoq  = get_monoq()
         scandir = "monomer"
         if self.optimize:
             scandir += "-opt"
@@ -1169,8 +1407,8 @@ while (table[ib][0]-table[ia][0]) > toler:
         os.chdir(mydir)
         for m in monomers:
             print("Will run %s" % m)
-            self.run_one_monomer(m, monoq)
-        os.chdir("../../")
+            self.run_one_monomer(m, act_mols)
+        os.chdir(self.root)
     
 def add_lot_args(parser):
     defbasis = [ "aug-cc-pvtz", "aug-cc-pvtz-pp", "aug-cc-pvqz", "def2-TZVPP", "def2-QZVPP" ]
@@ -1198,9 +1436,9 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-dimers", "--dimers", help="Compute dimer interactions based on compounds in a selection file, please provide file name with this flag", type=str, default=None)
     parser.add_argument("-monomers", "--monomers", help="Compute energy for monomeric compounds in a selection file, please provide file name with this flag", type=str, default=None)
     parser.add_argument("-user", "--userfiles", help="Employ input coordinates supplied in the 'user' directory with name similar to those in xyz/dimers, namely mol1#mol2#number.pdb. You still need to provide the -dimer flag", action="store_true")
-    gromacs = "gmx"
-    parser.add_argument("-gmx", "--gromacs", help="Command to run GROMACS, only needed for ESP calculations. Default "+gromacs, type=str, default=gromacs)
+    parser.add_argument("-userfile_list", "--userfile_list", help="Optional newline-delimited list of user PDB files to use with -user. Relative paths are resolved from the SaptACT root.", type=str, default=None)
     parser.add_argument("-esp", "--esp", help="Compute electrostatic potential for monomers", action="store_true")
+    parser.add_argument("--fixed_geometry", help="When used with --esp, skip the Psi4 geometry optimization and compute ESP/properties at the input geometry.", action="store_true")
     parser.add_argument("-opt", "--optimize", help="Optimize geometry, only for monomers", action="store_true")
     vdw0 = 1.4
     parser.add_argument("-vdw0", "--vdw0", help="Factor on Van der Waals radii for creating the first grid layer around atoms when doing ESP calculations. Default "+str(vdw0), type=float, default=vdw0)
@@ -1208,6 +1446,9 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-nlayer", "--nlayer", help="Number of grid layers around atoms when doing ESP calculations. Default "+str(nlayer), type=int, default=nlayer)
     dlayer = 0.2
     parser.add_argument("-layer", "--layer", help="Thickness of grid layers relative to the Van der Waals radius around atoms when doing ESP calculations. Default "+str(dlayer), type=float, default=dlayer)
+    parser.add_argument("-vdw_radii_set", "--vdw_radii_set", help="Van der Waals radii table to use. 'gromacs' keeps the legacy data/vdwradii.dat values, 'gaussian' uses data/vdwradii_gauss.dat.", choices=sorted(VDW_RADII_FILES), default="gromacs")
+    parser.add_argument("-point_density", "--point_density", help="Target candidate-point density on each atom sphere in points/Angstrom^2 for ESP shell generation. Default "+str(DEFAULT_POINT_DENSITY), type=float, default=DEFAULT_POINT_DENSITY)
+    parser.add_argument("-min_point_distance", "--min_point_distance", help="Global minimum separation in Angstrom used to thin surviving ESP shell points. Default "+str(DEFAULT_MIN_POINT_DISTANCE), type=float, default=DEFAULT_MIN_POINT_DISTANCE)
     parser.add_argument("-freq", "--frequency", help="Compute frequencies. This will also optimize the geometry, only for monomers", action="store_true")
     nconf = 1
     parser.add_argument("-nconf", "--nconf", help="Number of conformations for each monomer in single point calculations, zero means all available conformation in gromacs/compound. default "+str(nconf), type=int, default=nconf)
@@ -1228,11 +1469,7 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-hours", "--hours", help="Amount of hours to queue for, default "+str(hours), type=int, default=hours)
     parser.add_argument("-dryrun", "--dryrun", help="Write scripts but do not perform the runs", action="store_true")
     parser.add_argument("-force" , "--force", help="Run optimization even though it may have been done before", action="store_true")
-    host = "HOST"
-    scr  = None
-    if host in os.environ and os.environ[host] == "csb.bmc.uu.se":
-        scr = "/scratch"
-    parser.add_argument("-scratch", "--scratch_dir", help="Directory to write scratch files. If not given, the TMPDIR environment variable will be checked first, and if it does not exist the current working directory will be used. ", type=str, default=scr)
+    parser.add_argument("-scratch", "--scratch_dir", help="Scratch root for running each job. The generated job creates and tests a psi4_act directory under each candidate. If not given, it prefers host-local scratch paths: SLURM_TMPDIR, LOCAL_SCRATCH, SCRATCH, /scratch/$USER, and /scratch. Only after that does it try PDC_TMP, TMPDIR, /tmp/$USER, and /tmp before falling back to the submission directory. Results are copied back after the job finishes, then the local scratch work directory is deleted.", type=str, default=None)
     submit = "sbatch"
     parser.add_argument("-submit", "--submit", help="Command to submit to batch system, default "+submit, type=str, default=submit)
     args = parser.parse_args()
@@ -1242,8 +1479,6 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
 
 if __name__ == "__main__":
     args    = parse_args()
-    if args.esp and None == shutil.which(args.gromacs):
-        sys.exit("GROMACS command %s not in search path" % args.gromacs)
     if not args.dryrun and None == shutil.which("psi4"):
         sys.exit("Psi4 command not found in search path")
     psi4    = Psi4jobs(args)
@@ -1254,8 +1489,11 @@ if __name__ == "__main__":
         methods = [ args.method ]
     if type(bases) == str:
         bases = [ args.basis ]
+    act_mols   = Molecules()
+    act_mols.read_default()
+    print("Read molecule data for %d compounds" % act_mols.nmols())
 
-    vdwdict = get_vdwradii()
+    vdwdict = get_vdwradii(str(get_vdwradii_path(psi4ACT, args.vdw_radii_set)))
     for method in methods:
         psi4.set_method(method)
         for basis in bases:
@@ -1265,6 +1503,7 @@ if __name__ == "__main__":
             if args.atomization:
                 psi4.run_atoms()
             if args.dimers:
-                psi4.run_dimers(args.dimers, args.userfiles, vdwdict, args.force)
+                psi4.run_dimers(args.dimers, args.userfiles, vdwdict, args.force, act_mols)
             if args.monomers:
-                psi4.run_monomers(args.monomers)
+                psi4.run_monomers(args.monomers, act_mols)
+

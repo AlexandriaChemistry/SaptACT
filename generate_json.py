@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 
 import argparse, glob, os, json, shutil, sys, gzip, io, time
-from run_calcs import get_monoq
 from multiprocessing import Pool, cpu_count
+# From ACT-utilities
+from mol_csv_api import Molecules
 
 energies   = "energies"
-monoq_data = "data/monomer_charges.csv"
+monoq_data = "alexandria.json"
 Bohr       = 0.529177
 au2Debye   = 2.5417464519
 au2DebAng  = 1.3450342976
@@ -63,6 +64,17 @@ def lineToAtom(line:str, nwords:int)->dict:
             sys.exit("Incomprehensible line '%s' in logfile in %s" %
                      ( line, os.getcwd() ))
     return myatom
+
+def get_monoq()->dict:
+    '''Charge, multiplicity and number of atoms for all the names of
+    the compounds in the alexandria.json file of ACT-utilities.'''
+    act_mols = Molecules()
+    act_mols.read_default()
+    monoq    = {}
+    for name, molid in act_mols.name_dict.items():
+        mymol = act_mols.mols[int(molid)]
+        monoq[name] = { "charge": mymol.charge, "mult": mymol.mult, "natom": mymol.natom }
+    return monoq
 
 class Psi4Reader:
     def __init__(self, method:str, index:str, system:str,
@@ -504,7 +516,7 @@ if __name__ == "__main__":
                         pool_results.append(pool.apply_async(do_one,
                                                              [ inddir, method, calc, compounds, monoq, index, system, args.verbose, args.debug, args.force, root ] ) )
                     else:
-                        all_msgs += do_one( inddir, method, calc, compounds, monoq, index, system, args.verbose, args.debug, args.force )
+                        all_msgs += do_one( inddir, method, calc, compounds, monoq, index, system, args.verbose, args.debug, args.force, root )
                     num_jobs += 1
 
                 os.chdir("..")
