@@ -20,7 +20,7 @@ below the directories it is given.'''
 import argparse, csv, fnmatch, gzip, hashlib, json, os, pathlib, sqlite3, sys, tempfile, time, zlib
 from multiprocessing import Pool, cpu_count
 # The reader of Psi4 log files
-import generate_json as gj
+import psi4reader as p4r
 
 schema_version   = 1
 default_level    = 10
@@ -287,7 +287,7 @@ def read_calc(job:dict)->dict:
     job["reason"]    = None
     job["notes"]     = []
     job["unchanged"] = False
-    logfile, msg = gj.find_log(inddir, index)
+    logfile, msg = p4r.find_log(inddir, index)
     if logfile is None:
         if not msg.startswith("No log file"):
             job["reason"] = "both a .log and a .log.gz file"
@@ -301,7 +301,7 @@ def read_calc(job:dict)->dict:
         job["reason"] = "symbolic link, not followed"
         return job
     try:
-        logdata = gj.read_log_bytes(logfile)
+        logdata = p4r.read_log_bytes(logfile)
     except (OSError, EOFError, zlib.error) as err:
         job["reason"] = "log file cannot be read"
         job["notes"].append(str(err))
@@ -326,14 +326,14 @@ def read_calc(job:dict)->dict:
             job["unchanged"] = True
             return job
 
-    results, msgs = gj.read_psi4_log(logfile, job["lot"], job["calc"], job["compounds"],
+    results, msgs = p4r.read_psi4_log(logfile, job["lot"], job["calc"], job["compounds"],
                                      job["monoq"], index, job["system"],
-                                     lines=gj.log_lines(logdata))
+                                     lines=p4r.log_lines(logdata))
     if results is None:
         job["reason"] = "log file not correct or not complete"
         job["notes"]  = msgs
         return job
-    text = gj.json_text(results)
+    text = p4r.json_text(results)
     job["results"] = results
     for kind, ( path, data ) in disk.items():
         job["files"][kind] = ( os.path.basename(path), data )
@@ -347,13 +347,13 @@ def read_calc(job:dict)->dict:
         try:
             with open(resjson, "r") as inf:
                 oldtext = inf.read()
-            olden = json.loads(oldtext).get(gj.energies, {})
-            if olden != results[gj.energies]:
+            olden = json.loads(oldtext).get(p4r.energies, {})
+            if olden != results[p4r.energies]:
                 job["notes"].append("energies in the existing %s differ from those in the log file" % results_json)
         except (OSError, ValueError, AttributeError) as err:
             job["notes"].append("existing %s cannot be read" % results_json)
     if job["write_json"] and oldtext != text and not os.path.islink(resjson):
-        # As generate_json.py does, keep a backup of the existing file
+        # Keep a backup of the existing file
         if oldtext is not None:
             os.rename(resjson, resjson + ".bak")
         with open(resjson, "w") as outf:
@@ -421,7 +421,7 @@ class Writer:
                                ( method, basis, job["calctype"], job["system"], job["index"],
                                  results.get("jobtype"), natom, now() ))
         calc_id = cur.lastrowid
-        for name, value in results[gj.energies].items():
+        for name, value in results[p4r.energies].items():
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 self.con.execute("INSERT INTO energy VALUES (?, ?, ?)",
                                  ( calc_id, self.term_id(name), float(value) ))
@@ -470,7 +470,7 @@ def remove_stored_files(con, zs:Zstd, method:str, basis:str, stored:list):
                 continue
             try:
                 if kind == "log":
-                    data = gj.read_log_bytes(path)
+                    data = p4r.read_log_bytes(path)
                 else:
                     with open(path, "rb") as inf:
                         data = inf.read()
@@ -524,7 +524,7 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
     source = { "file": None, "compounds": None }
     if monoq is None:
         try:
-            monoq = gj.get_monoq(source)
+            monoq = p4r.get_monoq(source)
         except ImportError as err:
             raise DBError("Adding calculations needs the Python modules of ACT-utilities (%s)" % str(err))
     summary = { "added": 0, "updated": 0, "present": 0, "json": 0, "removed": 0,
@@ -561,14 +561,14 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
                     withlog = []
                     for index in indices:
                         inddir = os.path.join(sysdir, index)
-                        logfile, msg = gj.find_log(inddir, index)
+                        logfile, msg = p4r.find_log(inddir, index)
                         if ( logfile is None and msg.startswith("No log file") and
                              not ( calctype, system, index ) in present ):
                             summary["skipped"].append(( "no log file", inddir, [] ))
                         else:
                             withlog.append(index)
                     if len(withlog) > 0:
-                        summary["skipped"].append(( "compound not in %s" % gj.monoq_data, sysdir,
+                        summary["skipped"].append(( "compound not in %s" % p4r.monoq_data, sysdir,
                                                     [ "%d calculations, compound %s" % ( len(withlog), ", ".join(missing) ) ] ))
                     continue
                 mymonoq = { cc: monoq[cc] for cc in compounds }
@@ -1154,8 +1154,8 @@ def restore_calcs(con, keys:list)->int:
 
 class DBSource:
     '''Selected calculations at one level of theory in a data set, in
-    the form that add_monomers and add_dimers of write_molprop.py take
-    them. It is the counterpart of DirectorySource there.'''
+    the form that add_monomers and add_dimers of molprop_writer.py take
+    them.'''
     def __init__(self, data:DataSet, method:str, basis:str, rows:list):
         '''rows are calculations as select_calcs gives them.'''
         self.data   = data
@@ -1192,14 +1192,14 @@ class DBSource:
 
     def interaction_energies(self, calctype:str, system:str)->list:
         # Of all calculations of the complex in the data set, like
-        # write_molprop.py takes all of those in the directory
+        # in the directories
         return [ row[0] for row in self.con.execute(
             "SELECT value FROM energy JOIN term ON term.id = term_id JOIN calc ON calc.id = calc_id " +
             "WHERE term.name = 'InteractionEnergy' AND method = ? AND basis = ? AND calctype = ? AND system = ?",
             ( self.method, self.basis, calctype, system )) ]
 
     def potential(self, calctype:str, system:str, index:str)->list:
-        from write_molprop import esp_points
+        from molprop_writer import esp_points
         calc_id = self.calcs[calctype][system][index]
         name, grid = self.data.read_file(calc_id, "grid")
         name, esp  = self.data.read_file(calc_id, "esp")
@@ -1207,29 +1207,24 @@ class DBSource:
             return []
         return esp_points(grid.decode("utf-8").splitlines(), esp.decode("utf-8").splitlines(), system)
 
-def write_molprop_file(data, name:str, sel:dict, output:str, logfn:str, options:dict)->dict:
-    '''Write a molprop file for the selected calculations with the
-    code of write_molprop.py. data is a data set with the energies, or
-    an open database with the name to use for it in messages. The
-    options are those of that script:
-    compounds, deltaEmax, rmax, rmin, deltaHF, skipESP, reference,
-    dimerselection and verbose. Returns the number of calculations and
-    whether the file was processed by alexandria edit_mp.'''
+def molprop_modules():
+    '''The modules that writing molprop files needs, which come with
+    ACT-utilities and need RDKit.'''
     try:
-        import write_molprop as wm
+        import molprop_writer
         import molprops
         from mol_csv_api import Molecules
     except ImportError as err:
         raise DBError("Writing molprop files needs the Python modules of ACT-utilities and RDKit (%s)" % str(err))
-    data = as_dataset(data, name)
-    rows = select_calcs(data.con, sel)
-    if len(rows) == 0:
-        raise DBError("No calculations match the selection")
-    sources = []
-    for row in rows:
-        lot = ( row[1], row[2] )
-        if not lot in [ ( m, b ) for m, b, source in sources ]:
-            sources.append(( lot[0], lot[1], DBSource(data, lot[0], lot[1], rows) ))
+    return molprop_writer, molprops, Molecules
+
+def write_molprop_sources(sources:list, output:str, logfn:str, options:dict)->bool:
+    '''Write a molprop file for the calculations in sources, a list of
+    ( method, basis, source ), with the code of molprop_writer.py. The
+    options are compounds, deltaEmax, rmax, rmin, deltaHF, skipESP,
+    reference, dimerselection and verbose. Returns whether the file was
+    processed by alexandria edit_mp.'''
+    mw, molprops, Molecules = molprop_modules()
     args = argparse.Namespace(method=None, basis=None, selection=None, json=False, forceMax=1,
                               dimerselection=options.get("dimerselection"),
                               compounds=os.path.abspath(options.get("compounds", "COMPOUNDS")),
@@ -1239,7 +1234,7 @@ def write_molprop_file(data, name:str, sel:dict, output:str, logfn:str, options:
                               skipESP=options.get("skipESP", False),
                               reference=options.get("reference", "Spoel2026a"))
     if options.get("verbose", False):
-        wm.write_xml_debug = True
+        mw.write_xml_debug = True
         molprops.set_molprops_debug(True)
     act_mols = Molecules()
     act_mols.read_default()
@@ -1249,10 +1244,29 @@ def write_molprop_file(data, name:str, sel:dict, output:str, logfn:str, options:
     os.close(fd)
     try:
         with open(logfn, "w") as logf:
-            edited = wm.write_molprops(args, act_mols, sources, tempxml, output, logf)
+            edited = mw.write_molprops(args, act_mols, sources, tempxml, output, logf)
     finally:
         if os.path.exists(tempxml):
             os.remove(tempxml)
+    return edited
+
+def write_molprop_file(data, name:str, sel:dict, output:str, logfn:str, options:dict)->dict:
+    '''Write a molprop file for the selected calculations. data is a
+    data set with the energies, or an open database with the name to use
+    for it in messages. The options are those of write_molprop_sources.
+    Returns the number of calculations and whether the file was
+    processed by alexandria edit_mp.'''
+    molprop_modules()
+    data = as_dataset(data, name)
+    rows = select_calcs(data.con, sel)
+    if len(rows) == 0:
+        raise DBError("No calculations match the selection")
+    sources = []
+    for row in rows:
+        lot = ( row[1], row[2] )
+        if not lot in [ ( m, b ) for m, b, source in sources ]:
+            sources.append(( lot[0], lot[1], DBSource(data, lot[0], lot[1], rows) ))
+    edited = write_molprop_sources(sources, output, logfn, options)
     return { "calcs": len(rows), "edit_mp": edited }
 
 # ----------------------------------------------------------------------
@@ -1324,7 +1338,7 @@ def verify_db(con)->list:
                            con.execute("SELECT term_id, value FROM energy WHERE calc_id = ?", ( calc_id, )) }
                 try:
                     results  = json.loads(content.decode("utf-8"))
-                    expected = { name: float(value) for name, value in results[gj.energies].items()
+                    expected = { name: float(value) for name, value in results[p4r.energies].items()
                                  if isinstance(value, (int, float)) and not isinstance(value, bool) }
                     if stored != expected:
                         problems.append("%s: the energies in the table differ from those in the results" % label)
@@ -1758,7 +1772,7 @@ def parse_args():
     p.add_argument("-method", "--method", help="QM method", type=str, required=True)
     p.add_argument("-basis", "--basis", help="Basis set, including -fc for frozen core calculations", type=str, required=True)
     p.add_argument("-dir", "--dir", help="Directory in which the directory METHOD-BASIS is, default the current directory", type=str, default=".")
-    p.add_argument("-write_json", "--write_json", help="Write %s in the directory of each calculation that is added as well, as generate_json.py does" % results_json, action="store_true")
+    p.add_argument("-write_json", "--write_json", help="Write %s in the directory of each calculation that is added as well, for scripts that read it, like json2curve.py" % results_json, action="store_true")
     p.add_argument("-update", "--update", help="Replace a calculation that is in the database if its log file, input script or ESP files on disk differ from those in the database, provided that the log file is correct", action="store_true")
     p.add_argument("-remove_files", "--remove_files", help="Delete the log file, the input script and the ESP files of the calculations that were added from disk. Each file is first read back from the database and compared to the file on disk, and nothing is deleted if any of them differs. Other files, like %s, and the directories are left." % results_json, action="store_true")
     p.add_argument("-level", "--level", help="Compression level of zstd, default %d" % default_level, type=int, default=default_level)
@@ -1798,7 +1812,7 @@ def parse_args():
     p.set_defaults(func=cmd_remove)
 
     p = sub.add_parser("molprop", help="Write a molprop file for ACT",
-                       description="Write an ACT molprop file for the selected calculations, like write_molprop.py does for directories with %s files, and with the same options. Several levels of theory may be selected at once." % results_json)
+                       description="Write an ACT molprop file for the selected calculations. Several levels of theory may be selected at once. The file is processed by alexandria edit_mp if that program is found.")
     p.add_argument("database", metavar="DATABASE", nargs="+", help="The database, or several databases or a manifest of them to read as one data set")
     add_selection_args(p)
     defname = "molprop.xml"
@@ -1816,7 +1830,7 @@ def parse_args():
     p.add_argument("-se", "--skipESP", help="Do not write ESP data to make smaller files", action="store_true")
     ref = "Spoel2026a"
     p.add_argument("-ref", "--reference", help="Reference to insert in molprop file, default  "+ref, type=str, default=ref)
-    logfn = "write_molprop.log"
+    logfn = "molprop.log"
     p.add_argument("-g", "--logfn", help="Debugging output file, default "+logfn, type=str, default=logfn)
     p.add_argument("-v", "--verbose", help="Write debugging output", action="store_true")
     p.set_defaults(func=cmd_molprop)
