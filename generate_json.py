@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 
-import argparse, glob, os, json, shutil, sys, gzip, io, time
+#SBATCH -c 16
+#SBATCH -t 24:00:00
+
+import argparse, gzip, json, os, sys
 from multiprocessing import Pool, cpu_count
 # From ACT-utilities
 from mol_csv_api import Molecules
@@ -11,14 +14,21 @@ Bohr       = 0.529177
 au2Debye   = 2.5417464519
 au2DebAng  = 1.3450342976
 
-def get_sapt_map(method:str)->list:
+def get_sapt_map(method:str)->dict:
+    '''The lines with energies to look for in the log file of a SAPT
+    calculation. The method is the SAPT level followed by the basis
+    set, as in the name of the directory, e.g. sapt2+-aug-cc-pvdz.
+    An empty dictionary is returned for an unknown SAPT level.'''
     mydict = {}
+    # There is no hyphen in the name of a SAPT level, what follows the
+    # first one is the basis set.
+    level  = method.split("-")[0]
     if method.find("sapt0") >= 0:
-        mymap = [ { "key": "Total sSAPT0", "name": "InteractionEnergy", "n": 2 },
-                  { "key": "Electrostatics sSAPT0", "name": "Electrostatics", "n": 1},
-                  { "key": "Dispersion sSAPT0", "name": "Dispersion", "n": 1},
-                  { "key": "Exchange sSAPT0", "name": "Exchange", "n": 1},
-                  { "key": "Induction sSAPT0", "name": "Induction",  "n": 1} ]
+        mymap = { "Total sSAPT0": { "name": "InteractionEnergy", "n": 2 },
+                  "Electrostatics sSAPT0": { "name": "Electrostatics", "n": 1},
+                  "Dispersion sSAPT0": { "name": "Dispersion", "n": 1},
+                  "Exchange sSAPT0": { "name": "Exchange", "n": 1},
+                  "Induction sSAPT0": { "name": "Induction",  "n": 1} }
         mydict = mymap
     else:
         comps = [ "Electrostatics   ", "Elst10,r    ", "Elst12,r    ",
@@ -29,19 +39,42 @@ def get_sapt_map(method:str)->list:
                   "delta HF,r (2)  ",
                   "Exch-Disp20   ",
                   "Dispersion   ",
-                  "Disp20  ", "Disp21  ", "Disp22 (SDQ)  ", "Disp22 (T)   ",
-                  "Est. Disp22 (T) " ]
-        if method == "sapt2+-aug-cc-pvdz":
-            mydict = [ { "key": "Total SAPT2+", "name": "InteractionEnergy", "n": 2 } ]
-        elif method == "sapt2+(ccd)dmp2-aug-cc-pvtz":
-            mydict = [ { "key": "Total SAPT2+(CCD)dMP2", "name": "InteractionEnergy", "n": 2 } ]
-            comps += [  "delta MP2,r (2)    ", "Disp2 (CCD)   ", "Disp22 (S) (CCD)  ", "Disp22 (T) (CCD)  ", "Est. Disp22 (T) (CCD)  " ]
+                  "  Disp20  ", "  Disp21  ", "  Disp22 (SDQ)  ", "  Disp22 (T)   " ]
+        if level in [ "sapt2+3", "sapt2+" ]:
+            mydict = { "Total SAPT2+": { "name": "InteractionEnergy", "n": 2 } }
+            comps += [ "  Est. Disp22 (T)    " ]
+        elif level == "sapt2+(ccd)dmp2":
+            mydict = { "Total SAPT2+(CCD)dMP2": { "name": "InteractionEnergy", "n": 2 } }
+            comps += [  "  delta MP2,r (2)    ",
+                        "  Disp2 (CCD)   ",
+                        "  Disp22 (S) (CCD)  ",
+                        "  Disp22 (T) (CCD)  ",
+                        "   Est. Disp22 (T) (CCD)  " ]
+        elif level == "sapt2+3(ccd)dmp2":
+            mydict = { "Total SAPT2+3(CCD)dMP2": { "name": "InteractionEnergy", "n": 2 } }
+            comps += [  " Elst13,r  ",
+                        " Ind30,r  ",
+                        " Exch-Ind30,r     (S^2)  ",
+                        " delta HF,r (3)   ",
+                        " delta MP2,r (2)    ",
+                        " delta MP2,r (3)  ",
+                        " Disp30 ",
+                        " Disp2 (CCD)   ",
+                        " Disp22 (S) (CCD)  ",
+                        " Disp22 (T) (CCD)  ",
+                        "  Est. Disp22 (T) (CCD)    ",
+                        " Ind-Disp30  ",
+                        " Exch-Disp30  ",
+                        " Exch-Ind-Disp30  " ]
+
         if len(mydict) > 0:
             for comp in comps:
                 # Find location of energy on line
                 cstrip = comp.strip()
                 n = len(cstrip.split())
-                mydict.append({ "key": comp, "name": cstrip, "n": n})
+                if comp in mydict:
+                    sys.exit("Double key '%s'" % comp)
+                mydict[comp] =  { "name": cstrip, "n": n }
     return mydict
 
 def to_element(elem:str)->str:
@@ -51,18 +84,23 @@ def to_element(elem:str)->str:
         myelem += elem[1:].lower()
     return myelem
 
-def lineToAtom(line:str, nwords:int)->dict:
+def extractUnit(line:str)->float:
+    if line.find("Bohr") >= 0:
+        return Bohr
+    else:
+        return 1
+
+def lineToAtom(line:str, nwords:int, xUnitFactor:float)->dict:
     myatom = {}
     words = line.split()
-    if len(words) == nwords:
+    if len(words) >= nwords:
         try:
             myatom = {"elem": to_element(words[0]),
-                      "coords": [ float(words[1]),
-                                  float(words[2]),
-                                  float(words[3]) ] }
+                      "coords": [ float(words[1])*xUnitFactor,
+                                  float(words[2])*xUnitFactor,
+                                  float(words[3])*xUnitFactor ] }
         except ValueError:
-            sys.exit("Incomprehensible line '%s' in logfile in %s" %
-                     ( line, os.getcwd() ))
+            return {}
     return myatom
 
 def get_monoq()->dict:
@@ -76,180 +114,162 @@ def get_monoq()->dict:
         monoq[name] = { "charge": mymol.charge, "mult": mymol.mult, "natom": mymol.natom }
     return monoq
 
+def read_log_lines(logfile:str)->list:
+    '''Return the lines of a Psi4 log file, that may be gzipped.'''
+    if logfile.endswith(".gz"):
+        with gzip.open(logfile, "rt", encoding="utf-8", errors="replace") as inf:
+            return inf.readlines()
+    with open(logfile, "r", encoding="utf-8", errors="replace") as inf:
+        return inf.readlines()
+
+def find_log(workdir:str, index:str):
+    '''Look for the log file index.log or index.log.gz in workdir. Returns
+    the path of the file and a message. The path is None if there is no
+    log file, or if both files are present.'''
+    logfile = os.path.join(workdir, index + ".log")
+    gzfile  = logfile + ".gz"
+    haslog  = os.path.exists(logfile)
+    hasgz   = os.path.exists(gzfile)
+    if haslog and hasgz:
+        return None, "ALARM: both .log and .log.gz present in %s" % workdir
+    elif haslog:
+        return logfile, ""
+    elif hasgz:
+        return gzfile, ""
+    return None, "No log file in %s" % workdir
+
+def results_ok(mydict:dict)->bool:
+    '''Whether the results of a calculation have both energies and
+    coordinates.'''
+    return ("energies" in mydict and len(mydict["energies"]) > 0 and
+            "mols" in mydict and len(mydict["mols"]) > 0)
+
 class Psi4Reader:
+    '''Interprets the log file of a Psi4 calculation. The reader does
+    not write files and does not use or change the working directory.'''
     def __init__(self, method:str, index:str, system:str,
-                 verbose:bool, root:str, debug:bool=False):
+                 verbose:bool=False, debug:bool=False):
         self.mydict = { "method": method,
                         "mols": [],
                         "energies": {},
                         "system": system,
                         "index": index }
-        self.root    = root
-        self.verbose = verbose
-        self.debug   = debug
-        self.msgs    = []
+        self.verbose  = verbose
+        self.debug    = debug
+        self.msgs     = []
+        self.logLines = []
+        self.logFile  = ""
+        self.sapt     = method.find("sapt") >= 0
         self.sapt_map = {}
-        if method.find("sapt") >= 0:
-            if self.debug:
-                self.msgs.append("SAPT detected in %s" % ( os.getcwd()))
+        if self.sapt:
             self.sapt_map = get_sapt_map(method)
             if len(self.sapt_map) == 0:
                 self.msgs.append("Unknown SAPT method %s" % method)
-        self.read_log_lines(index)
-        self.read_out_lines(index)
 
-    def read_log_lines(self, index:str):
-        self.logLines = []
-        self.logFile  = index + ".log"
-        if os.path.exists(self.logFile):
-            with open(self.logFile, "r") as log:
-                self.logLines = log.readlines()
-        else:
-            self.logFile += ".gz"
-            if os.path.exists(self.logFile):
-                with gzip.open(self.logFile, 'rb') as ip:
-                    with io.TextIOWrapper(ip, encoding='utf-8') as decoder:
-                        self.logLines = decoder.readlines()
+    def set_log(self, logLines:list, logFile:str):
+        '''Pass the lines of the log file to the reader. The name of
+        the file is used in the results and in messages only.'''
+        self.logLines = logLines
+        self.logFile  = logFile
         if len(self.logLines) > 0:
-            self.mydict["logFile"] = self.logFile
+            self.mydict["logFile"] = os.path.basename(logFile)
+        if self.verbose:
+            self.msgs.append("Read %d lines from %s" % ( len(self.logLines), self.logFile) )
 
-    def read_out_lines(self, index:str):
-        self.outLines = []
-        self.outFile  = index+".out"
-        if not os.path.exists(self.outFile):
-            self.outFile = self.mydict["system"] + ".out"
-        if os.path.exists(self.outFile):
-            with open(self.outFile, "r") as inf:
-                self.outLines = inf.readlines()
-        if len(self.outLines) > 0:
-            self.mydict["outFile"] = self.outFile
+    def read(self, calc:str, compounds:list, monoq:dict)->bool:
+        '''Interpret the log file for a calculation of type calc, which
+        is one of opt, sp, scans or esp, for a system consisting of
+        compounds. Returns whether there are correct results.'''
+        for comp in compounds:
+            if not comp in monoq:
+                self.msgs.append("Compound %s not found in %s" % ( comp, monoq_data ) )
+                return False
+        if len(self.logLines) == 0:
+            self.msgs.append("Empty or missing logfile %s" % self.logFile)
+            return False
+        readOK = False
+        if self.sapt:
+            # A message was issued already for an unknown SAPT method
+            if len(self.sapt_map) > 0:
+                readOK = self.read_sapt_log(compounds, monoq)
+        elif calc == 'opt':
+            readOK = self.read_opt_log(compounds, monoq)
+        elif calc == 'sp':
+            readOK = self.read_sp_log(compounds, monoq)
+        elif calc == 'esp':
+            readOK = self.read_esp_log(compounds, monoq)
+        else:
+            self.msgs.append("Do not know how to read a calculation of type %s with method %s" %
+                             ( calc, self.mydict["method"] ) )
+        if readOK and not results_ok(self.mydict):
+            self.msgs.append("No energies or no coordinates in %s" % self.logFile)
+            readOK = False
+        return readOK
 
-    def read_electrostatics(self)->int:
+    def read_electrostatics(self):
         # Interpret the lines in order
-        outmap = {
-            "DIPOLE POLARIZABILITY": { "short": "alpha",      "nwords": 4, "subtype": 2, "value": 3, "factor": Bohr**3 },
-            "DIPOLE":                { "short": "dipole",     "nwords": 3, "subtype": 1, "value": 2, "factor": au2Debye  },
-            "QUADRUPOLE":            { "short": "quadrupole", "nwords": 3, "subtype": 1, "value": 2, "factor": au2DebAng  }
-        }
-        nlines    = 0
-        foundELEC = False
-        for line in self.outLines:
-            words = line.strip().split()
-            try:
-                for ok in outmap.keys():
-                    if line.find(ok) >= 0 and len(words) == outmap[ok]["nwords"]:
-                        short = outmap[ok]["short"]
-                        if not short in self.mydict:
-                            self.mydict[short] = {}
-                        self.mydict[short][words[outmap[ok]["subtype"]]] = float(words[outmap[ok]["value"] ]) * outmap[ok]["factor"]
-                        foundELEC = True
-                        nlines += 1
-            except ValueError:
-                self.msgs.append("Cannot read line '%s' in %s/%s\n" %
-                                 ( line.strip(), os.getcwd(), self.outFile ) )
-                break
-        if foundELEC:
-            self.mydict["jobtype"] = "Topology"
-        return nlines
-        
+        for myline in self.logLines:
+            line = myline.strip()
+            words = line.split()
+            # Check that both nuclear and electronic dipole contributions are present
+            if line.startswith("Dipole") and len(words) == 6:
+                if ((float(words[3]) != 0.0 and float(words[4]) != 0.0) or
+                    (float(words[3]) == 0.0 and float(words[4]) == 0.0)):
+                    if not words[0] in self.mydict:
+                        self.mydict[words[0]] = { "unit": "Debye" }
+                    self.mydict[words[0]][words[1]] = float(words[5])*au2Debye
+            elif line.startswith("Traceless") and len(words) == 6:
+                if ((float(words[3]) != 0.0 and float(words[4]) != 0.0) or
+                    (float(words[3]) == 0.0 and float(words[4]) == 0.0)):
+                    quad = "Quadrupole"
+                    if not quad in self.mydict:
+                        self.mydict[quad] = { "unit": "Debye-Angstrom" }
+                    # Psi4 only prints traceless XX/YY/ZZ explicitly. Those are the
+                    # diagonal elements we want to keep in results.json.
+                    self.mydict[quad][words[1]] = float(words[5])*1.5*au2DebAng
+            elif line.startswith("Quadrupole") and len(words) == 6 and words[1] in [ "XY", "XZ", "YZ" ]:
+                if ((float(words[3]) != 0.0 and float(words[4]) != 0.0) or
+                    (float(words[3]) == 0.0 and float(words[4]) == 0.0)):
+                    quad = "Quadrupole"
+                    if not quad in self.mydict:
+                        self.mydict[quad] = { "unit": "Debye-Angstrom" }
+                    # Off-diagonal elements are identical for raw and traceless
+                    # quadrupoles, so Psi4's Quadrupole XY/XZ/YZ lines provide the
+                    # full traceless tensor together with the Traceless XX/YY/ZZ lines.
+                    self.mydict[quad][words[1]] = float(words[5])*1.5*au2DebAng
+
     def add_mol(self, compound:str, monoq:dict, atoms:list):
         self.mydict["mols"].append({ "compound": compound,
                                      "charge": monoq[compound]["charge"],
                                      "mult": monoq[compound]["mult"],
                                      "atoms": atoms })
 
-    def out_error(self, nline: int, label:str):
-        self.msgs.append("Error %s reading line '%s' in %s/%s" % ( label, self.outLines[nline].strip(), os.getcwd(), self.outFile ) )
-
-    def read_out(self, compounds:list, monoq:dict)->bool:
-        if len(self.outLines) == 0:
-            self.msgs.append("Empty or missing outfile %s/%s" % ( os.getcwd(), self.outFile ))
-            return False
-        nline    = 0
-        natomtot = 0
-        for nm in range(len(compounds)):
-            if not compounds[nm] in monoq:
-                self.msgs.append("Compound %s missing from %s\n" % ( compounds[nm], monoq_data ))
-                return
-            try:
-                natom = int(self.outLines[nline])
-            except ValueError:
-                self.out_error(nline, "reading natom")
-                return False
-            if len(self.outLines) < natom+2:
-                self.msgs.append("File %s/%s incomplete" % ( os.getcwd(), self.outFile ) )
-                return
-            nline += 1
-            atoms = []
-            for j in range(natom):
-                try:
-                    words = self.outLines[nline+j].strip().split()
-                    if len(words) == 4:
-                        atoms.append( { "elem": to_element(words[0]),
-                                        "coords": [  float(words[1]),
-                                                     float(words[2]),
-                                                     float(words[3]) ] } )
-                except ValueError:
-                    self.out_error(nline, "reading atom")
-                    return False
-            self.add_mol(compounds[nm], monoq, atoms)
-            nline += natom
-            natomtot += natom
-        # Check for energy
-        if nline < len(self.outLines):
-            words = self.outLines[nline].strip().split()
-            if len(words) >= 2 and words[0] == "Energy":
-                try:
-                    self.mydict["energies"]["energy"] = float(words[1])
-                except ValueError:
-                    self.out_error(nline, "reading energy")
-                    return False
-            nline += 1
-        else:
-            self.out_error(nline, "missing energy")
-            return False
-
-        # Routine will return the number of lines read for electrostatics
-        oldnline = nline
-        nline += self.read_electrostatics()
-        self.msgs.append("In %s len(outLines) = %d, oldnline = %d nline = %d natomtot = %d" % ( os.getcwd(), len(self.outLines), oldnline, nline, natomtot ))
-        if len(self.outLines)-nline == natomtot:
-            # We likely have forces here
-            for nm in range(len(compounds)):
-                for j in range(len(self.mydict["mols"][nm]["atoms"])):
-                    words = self.outLines[nline].strip().split()
-                    try:
-                        self.msgs.append("Adding a force")
-                        force = [ float(words[0]), float(words[1]), float(words[2]) ]
-                        self.mydict["mols"][nm]["atoms"][j]["forces"] = force
-                    except ValueError:
-                        self.out_error(nline, "reading forces")
-                        return False
-                    nline += 1
-        return True
-
-    def logcoordsToMydict(self, logcoords:list, monoq:dict, compounds:list)->str:
+    def logcoordsToMydict(self, logcoords:list, monoq:dict, compounds:list):
+        '''Distribute the atoms from the log file over the compounds.
+        No compounds are stored if the atoms do not match them.'''
         n0     = 0
         elem   = "elem"
         coords = "coords"
         forces = "forces"
         self.mydict["mols"] = []
-        
-        msgs   = []
-        for n in range(len(compounds)):
+
+        # Check total number of atoms
+        natom  = 0
+        for comp in compounds:
+            natom += monoq[comp]["natom"]
+        if natom != len(logcoords):
+            self.msgs.append("Number of atoms for %s in %s (%d) does not match Psi4 output (%d) in %s. Ignoring this." %
+                             ( "#".join(compounds), monoq_data, natom, len(logcoords), self.logFile ) )
+            return
+        mols = []
+        for comp in compounds:
             atoms = []
-            comp  = compounds[n]
-            if not comp in monoq:
-                self.msgs.append("Compound not present in %s" % monoq_data)
-                return
             if monoq[comp]["natom"] == 0:
-                self.msgs("Incorrect number of atoms for %s in %s" % (comp, monoq_data) )
+                self.msgs.append("Incorrect number of atoms for %s in %s" % (comp, monoq_data ) )
                 return
+
             for k in range(monoq[comp]["natom"]):
-                atom           = {}
-                if len(logcoords) <= n0+k:
-                    msgs.append("Not enough atoms (%d) in logcoords, expected at least %d in %s" % ( len(logcoords), n0+k, os.getcwd() ))
-                    return
+                atom = {}
                 if elem in logcoords[n0+k] and coords in logcoords[n0+k]:
                     atom["elem"]   = logcoords[n0+k]["elem"]
                     atom["coords"] = logcoords[n0+k]["coords"]
@@ -257,60 +277,159 @@ class Psi4Reader:
                         atom[forces] = logcoords[n0+k][forces]
                     atoms.append(atom)
                 else:
-                    msgs.append("Incorrect logcoords '%s' in %s" % ( str(logcoords[n0+k]), os.getcwd()))
+                    self.msgs.append("Incorrect logcoords '%s' in %s" % ( str(logcoords[n0+k]), self.logFile))
                     return
-            self.add_mol(comp, monoq, atoms)
+            mols.append(( comp, atoms ))
             n0 += monoq[comp]["natom"]
-        return msgs
+        for comp, atoms in mols:
+            self.add_mol(comp, monoq, atoms)
+
+    def read_geometry(self, index:int):
+        xUnitFactor = None
+        logcoords   = []
+        while index < len(self.logLines):
+            line = self.logLines[index].strip()
+            if line.find("Geometry (in Angstrom)") >= 0:
+                xUnitFactor = extractUnit(line)
+                break
+            index += 1
+        # Jump forward two lines
+        index += 2
+        # Check if there are geometry calculations
+        if index >= len(self.logLines):
+            if self.verbose:
+                self.msgs.append("Could not find geometry calculation in logFile %s" % self.logFile)
+            return index, logcoords
+
+        # And, in some cases, two more lines.
+        if self.logLines[index].find("Center") > 0:
+            index += 2
+        doneAtoms = False
+        igeom  = index
+        while index < len(self.logLines) and not doneAtoms and xUnitFactor:
+            line = self.logLines[index].strip()
+            atom = lineToAtom(line, 4, xUnitFactor)
+            if len(atom.keys()) == 2:
+                logcoords.append(atom)
+                index += 1
+            elif index > igeom:
+                doneAtoms = True
+        return index, logcoords
 
     def read_opt_log(self, compounds:list, monoq:dict)->bool:
         if len(self.logLines) == 0:
-            self.msgs.append("Empty or missing logfile %s/%s\n" % ( os.getcwd(), self.logFile))
+            self.msgs.append("Empty or missing logfile %s" % self.logFile)
             return False
-        close = 0
-        logcoords = []
-        for i in range(len(self.logLines)):
-            line = self.logLines[i].strip()
-            ener = None
-            if line.find("Step    Total Energy") >= 0 and i+4 < len(self.logLines):
-                words = self.logLines[i+4].strip().split()
+        logcoords   = []
+        freq        = "frequencies"
+        inten       = "intensities"
+        index       = 0
+        while index < len(self.logLines):
+            line = self.logLines[index].strip()
+            if line.find("Step    Total Energy") >= 0 and index+4 < len(self.logLines):
+                words = self.logLines[index+4].strip().split()
                 if len(words) >= 10:
                     try:
                         self.mydict["energies"]["energy"] = float(words[1])
+                        self.mydict["energies"]["unit"] = "Hartree"
                     except ValueError:
-                        self.msgs.append("Cannot read energy on line %s in %s" % ( i+4, self.logFile))
-            if line.find("Final optimized geometry and variables") >= 0:
-                close = 1
-            if close == 1 and line.find("Geometry") >= 0:
-                close = 2
-            if close == 2:
-                atom = lineToAtom(line, 4)
-                if len(atom.keys()) == 2:
-                    logcoords.append(atom)
+                        self.msgs.append("Cannot read energy on line %s in %s" % ( index+4, self.logFile))
+            elif line.find("Final optimized geometry and variables") >= 0:
+                index, logcoords = self.read_geometry(index)
+                continue
+
+            elif line.startswith("Freq"):
+                self.msgs.append("Found frequencies in %s" % self.logFile)
+                words = line.strip().split()
+                if len(words) > 2:
+                    if not freq in self.mydict:
+                        self.mydict[freq] = []
+                    for w in words[2:]:
+                        try:
+                            self.mydict[freq].append(float(w))
+                        except ValueError:
+                            self.msgs.append("Do not understand frequency value '%s' in %s" % ( w, self.logFile ))
+            elif line.startswith("IR activ"):
+                self.msgs.append("Found intensities in %s" % self.logFile)
+                words = line.strip().split()
+                if len(words) > 3:
+                    if not inten in self.mydict:
+                        self.mydict[inten] = []
+                    for w in words[3:]:
+                        try:
+                            self.mydict[inten].append(float(w))
+                        except ValueError:
+                            self.msgs.append("Do not understand intensity value '%s' in %s" % ( w, self.logFile ))
+            elif line.startswith("Entropy, S"):
+                rename = { "Electronic": "Selec", "Rotational": "Srot",
+                           "Translational": "Strans", "Vibrational": "Svib",
+                           "Total": "S0" }
+                self.msgs.append("Found entropy in %s" % self.logFile)
+                self.mydict["entropy"] = { "unit": "J/mol K" }
+                for j in range(index+1, min(index+6, len(self.logLines))):
+                    lll = self.logLines[j].strip()
+                    words = lll.split()
+                    if len(words) >= 10:
+                        self.mydict["entropy"][rename[words[0]]] = float(words[5])
+                index += 6
+            elif line.startswith("Constant volume heat capacity, Cv"):
+                rename = { "Electronic": "Cvelec", "Rotational": "Cvrot",
+                           "Translational": "Cvtrans", "Vibrational": "Cvvib",
+                           "Total": "Cv" }
+                self.msgs.append("Found constant volume heat capacity in %s" % self.logFile)
+                self.mydict["Cv"] = { "unit": "J/mol K" }
+                for j in range(index+1, min(index+6, len(self.logLines))):
+                    lll = self.logLines[j].strip()
+                    words = lll.split()
+                    if len(words) >= 10:
+                        self.mydict["Cv"][rename[words[0]]] = float(words[5])
+                index += 6
+            elif line.startswith("Vibrational ZPVE"):
+                words = line.split()
+                if len(words) == 10:
+                    self.mydict["energies"]["ZPVE"] = float(words[6])
+
+            index += 1
 
         self.logcoordsToMydict(logcoords, monoq, compounds)
         self.mydict["jobtype"] = "Opt"
         return True
 
+    def read_esp_log(self, compounds:list, monoq:dict)->bool:
+        if len(self.logLines) == 0:
+            self.msgs.append("Empty or missing logfile %s" % self.logFile)
+            return False
+        logcoords = []
+        index     = 0
+        while index < len(self.logLines):
+            line = self.logLines[index].strip()
+            if ((line.find("Total Energy              =") >= 0) or
+                (line.find("Total Energy =") >= 0)):
+                words = line.strip().split()
+                if len(words) >= 4:
+                    try:
+                        self.mydict["energies"]["energy"] = float(words[3])
+                    except ValueError:
+                        self.msgs.append("Cannot read energy on line %s in %s" % ( index, self.logFile))
+                        return False
+            if line.find("Geometry") >= 0 and line.find("==>") < 0:
+                index, logcoords = self.read_geometry(index)
+            else:
+                index += 1
+        self.mydict["jobtype"] = "Opt"
+        self.read_electrostatics()
+        self.logcoordsToMydict(logcoords, monoq, compounds)
+        return True
+
     def read_sp_log(self, compounds:list, monoq:dict)->bool:
         if len(self.logLines) == 0:
-            self.msgs.append("Empty logfile %s/%s\n" % ( os.getcwd(), self.logFile))
+            self.msgs.append("Empty or missing logfile %s" % self.logFile)
             return False
-        centerDone = False
-        energy     = None
-        close = 0
-        logcoords = []
+        logcoords   = []
         for ii in range(len(self.logLines)):
             line = self.logLines[ii].strip()
-            if not centerDone and line.find("Center") >= 0 and line.find("Mass") >= 0:
-                k = ii + 2
-                atom = lineToAtom(self.logLines[k].strip(), 5)
-                while (len(atom.keys()) == 2):
-                    logcoords.append(atom)
-                    k += 1
-                    atom = lineToAtom(self.logLines[k].strip(), 5)
-                
-                centerDone = True
+            if line.find("Geometry") >= 0:
+                _, logcoords = self.read_geometry(ii)
             if line.find("-Total Gradient:") >= 0:
                 forces = []
                 for k in range(ii+3, ii+3 + len(logcoords)):
@@ -320,131 +439,179 @@ class Psi4Reader:
                             try:
                                 forces.append( [ -float(words[1]), -float(words[2]), -float(words[3]) ] )
                             except ValueError:
-                                self.msgs.append("Incorrect forces on line '%s'" % self.logLines[k].strip())
+                                self.msgs.append("Incorrect forces on line '%s' in %s" % ( self.logLines[k].strip(), self.logFile ))
                 if len(forces) == len(logcoords):
                     for k in range(len(logcoords)):
                         logcoords[k]["forces"] = forces[k]
-            if line.find("Total Energy") >= 0:
+            if line.find("SCS Total Energy") >= 0:
                 words = line.split()
-                if len(words) >= 4:
+                if len(words) >= 6:
                     try:
-                        self.mydict["energies"]["energy"] = float(words[3])
+                        self.mydict["energies"]["energy"] = float(words[4])
 
                     except ValueError:
-                        self.msgs.append("Cannot read energy from line '%s' in %s" % ( line.strip(), os.getcwd() ) )
+                        if not line.find("Delta") > 0:
+                            self.msgs.append("Cannot read energy from line '%s' in %s" % ( line.strip(), self.logFile ) )
+            elif line.find("CCSD(T) total energy") >= 0:
+                words = line.split()
+                if len(words) >= 5:
+                    try:
+                        self.mydict["energies"]["energy"] = float(words[5])
+
+                    except (ValueError, IndexError):
+                        if not line.find("Delta") > 0:
+                            self.msgs.append("Cannot read energy from line '%s' in %s" % ( line.strip(), self.logFile ) )
 
         self.logcoordsToMydict(logcoords, monoq, compounds)
         self.mydict["jobtype"] = "SP"
         return True
-         
+
     def read_sapt_log(self, compounds:list, monoq:dict)->bool:
         if len(self.logLines) == 0:
-            self.msgs.append("Empty logfile %s/%s\n" % ( os.getcwd(), self.logFile))
+            self.msgs.append("Empty or missing logfile %s" % self.logFile)
             return False
 
         self.mydict[energies] = {}
         centerDone  = False
         logcoords   = []
+        xUnitFactor = 1
         for ii in range(len(self.logLines)):
-            line = self.logLines[ii].strip()
+            line = self.logLines[ii]
+            if line.find("Geometry") >= 0:
+                xUnitFactor = extractUnit(line)
             if not centerDone and line.find("Center") >= 0 and line.find("Mass") >= 0:
                 k = ii + 2
-                atom = lineToAtom(self.logLines[k].strip(), 5)
-                while (len(atom.keys()) == 2):
+                while k < len(self.logLines):
+                    atom = lineToAtom(self.logLines[k].strip(), 5, xUnitFactor)
+                    if len(atom.keys()) != 2:
+                        break
                     logcoords.append(atom)
                     k += 1
-                    atom = lineToAtom(self.logLines[k].strip(), 5)
 
                 centerDone = True
                 # Skip to next line
                 continue
 
             # Now check for SAPT energies, reset energy from outfile if present
-            nmax = 0
-            mkey = None
-            for mm in self.sapt_map:
-                words = line.split()
-                if len(words) > 6:
-                    if line.find(mm["key"]) >= 0:
-                        n = mm["n"]
-                        if n > nmax:
+            nmax  = 0
+            mkey  = None
+            mlen  = 0
+            words = line.split()
+            if len(words) > 6:
+                for mm,mval in self.sapt_map.items():
+                    if line.find(mm) >= 0:
+                        n = mval["n"]
+                        if n > nmax and len(mval["name"]) > mlen:
                             nmax = n
-                            mkey = mm["name"]
+                            mkey = mval["name"]
+                            mlen = len(mkey)
             # Check whether we found something
             if mkey and nmax > 0:
                 try:
                     if mkey in self.mydict[energies]:
-                        self.msgs.append("Warning: duplicate key '%s' in mydict\n" % mkey)
+                        self.msgs.append("Warning: duplicate key '%s' in %s" % ( mkey, self.logFile ))
                     self.mydict[energies][mkey] = float(words[nmax])/1000
                 except ValueError:
-                    self.msgs.append("Incomprehensible line '%s' n = %d\n" % (line.strip(), nmax))
+                    self.msgs.append("Incomprehensible line '%s' n = %d in %s" % ( line.strip(), nmax, self.logFile ))
                     return False
 
         self.logcoordsToMydict(logcoords, monoq, compounds)
         if self.debug:
-            self.msgs.append("Found %d energies in %s/%s\n" %
-                             ( len(self.mydict[energies]),
-                               os.getcwd(), self.logFile ) )
+            self.msgs.append("Found %d energies in %s" %
+                             ( len(self.mydict[energies]), self.logFile ) )
         self.mydict["jobtype"] = "SP"
-        return True
+        # TODO: Check whether this is overly demanding.
+        if len(self.mydict[energies]) == len(self.sapt_map):
+            return True
+        else:
+            for sm in self.sapt_map:
+                if not self.sapt_map[sm]["name"] in self.mydict[energies]:
+                    self.msgs.append("Missing energy '%s' in %s" % ( sm.strip(), self.logFile ))
+            self.msgs.append("Read %d energies, but expected %d. Read %s" % ( len(self.mydict[energies]), len(self.sapt_map), str(self.mydict[energies]) ) )
+            return False
 
-    def save_json(self, outFile:str):
-        with open(outFile, "w") as jf:
-            json.dump(self.mydict, jf, sort_keys=True, indent=4)
-        if self.verbose:
-            self.msgs.append("Stored %s/%s with %d energies\n" %
-                             ( os.getcwd(), outFile, len(self.mydict[energies]) ) )
+def read_psi4_log(logfile:str, method:str, calc:str, compounds:list,
+                  monoq:dict, index:str, system:str,
+                  verbose:bool=False, debug:bool=False, lines:list=None):
+    '''Interpret the Psi4 log file of one calculation, without writing
+    a file or changing directory.
+
+    logfile   path of the log file, that may be gzipped
+    method    method and basis set as in the directory name, e.g. MP2-aug-cc-pvtz
+    calc      type of calculation: opt, sp, scans or esp
+    compounds names of the compounds in the system
+    monoq     charge, multiplicity and number of atoms of (at least)
+              these compounds, see get_monoq
+    index     name of the calculation, e.g. 0261
+    system    name of the system, e.g. water#ammonia
+    lines     the content of the log file, if it was read already. In
+              that case logfile is used as a name only.
+
+    Returns the dictionary that makes up results.json and the list of
+    messages. The dictionary is None if there are no correct results.'''
+    reader = Psi4Reader(method, index, system, verbose, debug)
+    if lines is None:
+        try:
+            lines = read_log_lines(logfile)
+        except (OSError, EOFError) as err:
+            reader.msgs.append("Cannot read %s: %s" % ( logfile, str(err) ))
+            return None, reader.msgs
+    reader.set_log(lines, logfile)
+    if reader.read(calc, compounds, monoq):
+        return reader.mydict, reader.msgs
+    return None, reader.msgs
+
+def write_json(mydict:dict, outFile:str):
+    with open(outFile, "w") as jf:
+        json.dump(mydict, jf, sort_keys=True, indent=4)
 
 def check_json(rj:str)->bool:
     json_ok = False
     try:
         with open(rj, "r") as inf:
-            mydict = json.load(inf)
-            if ("energies" in mydict and len(mydict["energies"]) > 0 and
-                "mols" in mydict and len(mydict["mols"]) > 0):
-                json_ok = True
+            json_ok = results_ok(json.load(inf))
     except:
         json_ok = False
     return json_ok
 
-def do_one(workdir:str, method:str, calc:str, compounds, monoq:dict, index:str,
-           system:str, verbose:bool, debug:bool, force:bool, root:str):
-    os.chdir(workdir)
+def do_one(workdir:str, method:str, calc:str, compounds:list, monoq:dict, index:str,
+           system:str, verbose:bool, debug:bool, force:bool)->list:
+    '''Read the log file in workdir and write results.json there.
+    Returns a list of messages.'''
     msgs = []
     if debug:
-        msgs.append("Hello from %s" % os.getcwd())
-    reader = Psi4Reader(method, index, system, verbose, root, debug)
-    resjson = "results.json"
+        msgs.append("Hello from %s" % workdir)
+    resjson = os.path.join(workdir, "results.json")
     json_ok = os.path.exists(resjson) and check_json(resjson)
     if not json_ok or force:
         # Make a backup of the existing file.
         if os.path.exists(resjson):
             os.rename(resjson, resjson+".bak")
-        readOK = False
-        # Read stuff from outfile first ...
-        # readOK = reader.read_out(compounds, monoq)
-        # ... but if we have a correct log file, rewrite the coordinates
-        # and the energies
-        if len(reader.logLines) > 0:
-            if method.find("sapt") >= 0:
-                readOK = reader.read_sapt_log(compounds, monoq)
-            elif calc == 'opt':
-                readOK = reader.read_opt_log(compounds, monoq)
-            elif calc == 'sp':
-                readOK = reader.read_sp_log(compounds, monoq)
+        logfile, msg = find_log(workdir, index)
+        if logfile:
+            mydict, readmsgs = read_psi4_log(logfile, method, calc, compounds, monoq,
+                                             index, system, verbose, debug)
+            if mydict:
+                write_json(mydict, resjson)
+                if verbose:
+                    msgs.append("Stored %s with %d energies" %
+                                ( resjson, len(mydict[energies]) ) )
+            else:
+                msgs.append("Problem reading %s. Method is %s" % ( logfile, method ) )
+            msgs += readmsgs
         else:
-            msgs.append("No log file in %s" % os.getcwd())
-        if readOK:
-            reader.save_json(resjson)
-        msgs += reader.msgs
-
+            msgs.append(msg)
     return msgs
 
-    
+def subdirs(path:str)->list:
+    '''Sorted names of the directories in path.'''
+    return sorted([ d for d in os.listdir(path)
+                    if not d.startswith(".") and os.path.isdir(os.path.join(path, d)) ])
+
 def parse_args():
-    desc = """Convert (gzipped) log file(s) and/or out files to results.json.
-    If a results.json file exists already, the directory will be skipped, unless
-    the --force flag is used. 
+    desc = """Convert (gzipped) Psi4 log files to results.json files.
+    If a correct results.json file exists already, the directory will be skipped,
+    unless the --force flag is used.
     """
     parser  = argparse.ArgumentParser(description=desc)
     defbasis = "aug-cc-pvdz"
@@ -460,87 +627,63 @@ def parse_args():
 
     return args
 
-if __name__ == "__main__":                
+def main():
     args = parse_args()
     method = args.method + "-" + args.basis
     if not os.path.isdir(method):
         sys.exit("No such dir '%s'" % method)
+    root = os.path.abspath(method)
 
     # Monomer properties
-    monoq = get_monoq()
+    monoq  = get_monoq()
     logfnm = "generate_json.log"
-    outf = open(logfnm, "w")
-    os.chdir(method)
-    root = os.getcwd()
+
+    # Parallel processing
+    ncpu = 1
+    if args.ncore > 1:
+        ncpu         = max(1, min(args.ncore, cpu_count())-1)
+        args.verbose = False
+        args.debug   = False
 
     # Output
     all_msgs = []
 
-    # Parallel processing
-    ncpu     = 1
-    num_jobs = 0
-    pool     = None
-    if args.ncore > 1:
-        ncpu         = min(args.ncore, cpu_count())-1
-        pool         = Pool(ncpu)
-        pool_results = []
-        print("Will run the script on %d cores" % ( ncpu ))
-        args.verbose = False
-        args.debug   = False
-    complexes = { "1": "monomer", "2": "dimer" }
-    for ckey in complexes.keys():
+    # Collect the calculations
+    jobs = []
+    for cplx in [ "monomer", "dimer" ]:
         for calc in [ "opt", "sp", "scans", "esp" ]:
-            subdir = root + "/" + complexes[ckey] + "-" + calc
+            subdir = os.path.join(root, cplx + "-" + calc)
             if not os.path.isdir(subdir):
                 continue
-            os.chdir(subdir)
-            for system in sorted(glob.glob("*")):
-                if not os.path.isdir(system):
-                    continue
+            for system in subdirs(subdir):
+                sysdir = os.path.join(subdir, system)
                 if args.verbose:
-                    print("%s/%s" % ( subdir, system ) )
+                    print(sysdir)
                 compounds = system.split("#")
-                for cc in compounds:
-                    if not cc in monoq:
-                        outf.write("Compound '%s' not found in %s, ignoring '%s'\n" % ( cc, monoq_data, system ))
-                        continue
-                sysdir = subdir + "/" + system
-                os.chdir(sysdir)
-                for index in glob.glob("*"):
-                    if not os.path.isdir(index):
-                        continue
-                    inddir = sysdir + "/" + index
-                    if args.debug:
-                        outf.write("Now in dir %s\n" % os.getcwd())
-                    if pool:
-                        pool_results.append(pool.apply_async(do_one,
-                                                             [ inddir, method, calc, compounds, monoq, index, system, args.verbose, args.debug, args.force, root ] ) )
-                    else:
-                        all_msgs += do_one( inddir, method, calc, compounds, monoq, index, system, args.verbose, args.debug, args.force, root )
-                    num_jobs += 1
+                missing   = [ cc for cc in compounds if not cc in monoq ]
+                if len(missing) > 0:
+                    for cc in missing:
+                        all_msgs.append("Compound '%s' not found in %s, ignoring '%s'" % ( cc, monoq_data, sysdir ))
+                    continue
+                # Pass the properties of these compounds only
+                mymonoq = { cc: monoq[cc] for cc in compounds }
+                for index in subdirs(sysdir):
+                    jobs.append(( os.path.join(sysdir, index), method, calc, compounds,
+                                  mymonoq, index, system, args.verbose, args.debug, args.force ))
 
-                os.chdir("..")
-            os.chdir("..")
-    os.chdir(root)
+    if ncpu > 1 and len(jobs) > 1:
+        print("Will run the script on %d cores for %d calculations" % ( ncpu, len(jobs) ))
+        with Pool(ncpu) as pool:
+            for msgs in pool.starmap(do_one, jobs):
+                all_msgs += msgs
+    else:
+        for job in jobs:
+            all_msgs += do_one(*job)
 
-    if pool:
-        # Check output from parallel runs
-        print("\nWaiting for the %d workers and %d jobs to finish ..." % ( ncpu, num_jobs ) )
-        iter  = 0
-        sleep = 2
-        all_finished = False
-        while iter < 10*num_jobs and not all_finished:
-            all_finished = True
-            for res in pool_results:
-                if not res.ready():
-                    all_finished = False
-                    
-            time.sleep(sleep)
-            iter += sleep
-        for res in pool_results:
-            all_msgs += res.get()
-        
-    for msg in all_msgs:
-        outf.write("%s\n" % msg)
-    outf.close()
+    with open(logfnm, "w") as outf:
+        for msg in all_msgs:
+            outf.write("%s\n" % msg)
     print("Please check your output and %s for more information" % logfnm)
+
+if __name__ == "__main__":
+    main()
