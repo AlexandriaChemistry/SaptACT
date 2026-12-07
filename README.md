@@ -74,3 +74,82 @@ The bonds in the compounds are taken from reference structures, one file *name.s
 in the directory given by the -compounds flag (default *COMPOUNDS*). For a compound without a reference
 structure the bonds are determined from the coordinates of the calculations instead, which is noted
 in the log file.
+
+## Storing calculations in a results database
+Finished calculations can be stored in a results database, a single file that holds the Psi4 log file,
+the input script and the content of *results.json* of many calculations in compressed form, and for
+ESP calculations the files *grid.dat* and *grid_esp.dat* as well. A database takes less space than the
+directories, it is one file to copy or share, and the energies in it can be looked up without unpacking anything.
+
+Make a database and add all calculations at one level of theory to it:
+```
+./results_db.py create mydata -desc "SAPT2+ energies of dimers"
+./results_db.py add mydata.db -method sapt2+ -basis aug-cc-pvdz
+```
+The second command reads the log files below the directory *sapt2+-aug-cc-pvdz*, like *generate_json.py* does,
+so there is no need to run that script first. Only calculations with a correct and complete log file are added.
+The others are counted on the screen and listed with the reason in the file *results_db.log*.
+Calculations that are in the database already are skipped, so you can run the command again when more
+calculations have finished. No file in the directories is changed or removed. With the flag -write_json the
+*results.json* files are written to the directories too.
+
+Two more flags of this command change what is there, in the database or on disk:
+- With -update a calculation that is in the database already is replaced if its log file, input script or
+  ESP files on disk differ from those in the database, provided that the new log file is correct.
+- With -remove_files the log file, the input script and the ESP files of the calculations that were just
+  added are deleted from the directories. Each file is first read back from the database and compared to
+  the file on disk, and nothing at all is deleted if any of them differs. Other files, like *results.json*,
+  and the directories stay.
+
+To see what is in a database:
+```
+./results_db.py info mydata.db
+./results_db.py list mydata.db -system 'water#*' -count
+```
+Calculations can be selected with the flags -method, -basis, -type (for instance dimer-scans), -system, -index
+and with a selection file (-sel) like the one for *run_calcs.py*.
+
+The energies are available without unpacking any file, as a table on the screen or in a csv file, with
+one line per calculation and one column per energy term. They are the numbers in *results.json*, in Hartree:
+```
+./results_db.py energies mydata.db -system 'water#*' -term InteractionEnergy Electrostatics Exchange
+./results_db.py energies mydata.db -type dimer-scans -csv energies.csv
+```
+For anything else you can use an SQL query, which can only read from the database:
+```
+./results_db.py sql mydata.db "SELECT system, count(*) FROM calc GROUP BY system"
+```
+The tables are listed by `./results_db.py sql -h`.
+
+To remove calculations from a database:
+```
+./results_db.py remove mydata.db -system water#ammonia -index 0261
+```
+The script shows how many calculations match and asks for confirmation before it removes them.
+Files on disk are not touched.
+
+To get the files of calculations back in the directory layout of *run_calcs.py*:
+```
+./results_db.py extract mydata.db -system water#ammonia -o restored
+```
+Existing files are not overwritten. Add -esp to get the files *grid.dat* and *grid_esp.dat* of ESP calculations too.
+
+To check that a database and all the files in it are intact:
+```
+./results_db.py verify mydata.db
+```
+
+The script needs Python 3.14 or newer, or else the Python package *zstandard*
+(`conda install -c conda-forge zstandard`). See
+```
+./results_db.py -h
+./results_db.py add -h
+```
+for more information.
+
+## Tests
+The directory *tests* has tests of the reader of Psi4 log files and of the results database, on a few small
+Psi4 calculations. Run them with
+```
+pytest tests
+```

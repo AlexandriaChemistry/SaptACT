@@ -3,10 +3,8 @@
 #SBATCH -c 16
 #SBATCH -t 24:00:00
 
-import argparse, gzip, json, os, sys
+import argparse, gzip, io, json, os, sys, zlib
 from multiprocessing import Pool, cpu_count
-# From ACT-utilities
-from mol_csv_api import Molecules
 
 energies   = "energies"
 monoq_data = "alexandria.json"
@@ -106,6 +104,9 @@ def lineToAtom(line:str, nwords:int, xUnitFactor:float)->dict:
 def get_monoq()->dict:
     '''Charge, multiplicity and number of atoms for all the names of
     the compounds in the alexandria.json file of ACT-utilities.'''
+    # From ACT-utilities. Imported here since reading a log file for
+    # which these properties are known already does not need it.
+    from mol_csv_api import Molecules
     act_mols = Molecules()
     act_mols.read_default()
     monoq    = {}
@@ -114,13 +115,23 @@ def get_monoq()->dict:
         monoq[name] = { "charge": mymol.charge, "mult": mymol.mult, "natom": mymol.natom }
     return monoq
 
+def read_log_bytes(logfile:str)->bytes:
+    '''Return the uncompressed content of a Psi4 log file, that may be
+    gzipped.'''
+    with open(logfile, "rb") as inf:
+        data = inf.read()
+    if logfile.endswith(".gz"):
+        data = gzip.decompress(data)
+    return data
+
+def log_lines(data:bytes)->list:
+    '''Turn the content of a Psi4 log file into lines.'''
+    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace") as inf:
+        return inf.readlines()
+
 def read_log_lines(logfile:str)->list:
     '''Return the lines of a Psi4 log file, that may be gzipped.'''
-    if logfile.endswith(".gz"):
-        with gzip.open(logfile, "rt", encoding="utf-8", errors="replace") as inf:
-            return inf.readlines()
-    with open(logfile, "r", encoding="utf-8", errors="replace") as inf:
-        return inf.readlines()
+    return log_lines(read_log_bytes(logfile))
 
 def find_log(workdir:str, index:str):
     '''Look for the log file index.log or index.log.gz in workdir. Returns
@@ -553,7 +564,7 @@ def read_psi4_log(logfile:str, method:str, calc:str, compounds:list,
     if lines is None:
         try:
             lines = read_log_lines(logfile)
-        except (OSError, EOFError) as err:
+        except (OSError, EOFError, zlib.error) as err:
             reader.msgs.append("Cannot read %s: %s" % ( logfile, str(err) ))
             return None, reader.msgs
     reader.set_log(lines, logfile)
@@ -561,9 +572,13 @@ def read_psi4_log(logfile:str, method:str, calc:str, compounds:list,
         return reader.mydict, reader.msgs
     return None, reader.msgs
 
+def json_text(mydict:dict)->str:
+    '''The content of results.json for a results dictionary.'''
+    return json.dumps(mydict, sort_keys=True, indent=4)
+
 def write_json(mydict:dict, outFile:str):
     with open(outFile, "w") as jf:
-        json.dump(mydict, jf, sort_keys=True, indent=4)
+        jf.write(json_text(mydict))
 
 def check_json(rj:str)->bool:
     json_ok = False

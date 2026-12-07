@@ -1,0 +1,58 @@
+{
+    "Dipole": {
+        "X": 0.0,
+        "Y": 0.0,
+        "Z": -1.9772743831634674,
+        "unit": "Debye"
+    },
+    "Quadrupole": {
+        "XX": -2.3324851745287005,
+        "XY": -0.0,
+        "XZ": 0.0,
+        "YY": 2.7065523267756624,
+        "YZ": 0.0,
+        "ZZ": -0.3740671522469616,
+        "unit": "Debye-Angstrom"
+    },
+    "energies": {
+        "energy": -76.0602871611178
+    },
+    "index": "0000",
+    "jobtype": "Opt",
+    "logFile": "0000.log.gz",
+    "method": "HF-aug-cc-pvtz",
+    "mols": [
+        {
+            "atoms": [
+                {
+                    "coords": [
+                        0.0,
+                        0.0,
+                        0.117
+                    ],
+                    "elem": "O"
+                },
+                {
+                    "coords": [
+                        -0.0,
+                        0.7634,
+                        -0.4681
+                    ],
+                    "elem": "H"
+                },
+                {
+                    "coords": [
+                        0.0,
+                        -0.7634,
+                        -0.4681
+                    ],
+                    "elem": "H"
+                }
+            ],
+            "charge": 0,
+            "compound": "water",
+            "mult": 1
+        }
+    ],
+    "system": "water"
+}
