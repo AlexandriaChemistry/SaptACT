@@ -45,6 +45,18 @@ The selection file remains the same, but you have to use a slightly different co
 ./run_calcs.py -v -ncore 32 -hours 48 -dimers sample.dat -user 
 ```
 
+For monomers the script computes the structure in xyz/monomers, or, with -nconf, conformations
+taken from gromacs/compound/index/index.xyz:
+```
+./run_calcs.py -monomers monomers.dat -method MP2 -basis aug-cc-pvtz -nconf 100 -hours 72
+```
+With more than one conformation, one job per compound runs all calculations one after the other: the
+script *compound-series.py* in the directory of the compound. Conformation number i (counted from zero) goes to
+directory i, e.g. 0000. If the job stops before the series is complete, for instance at the time limit,
+the same command continues the series where it ended. Finished calculations are skipped, and the job is
+not submitted again while it is still in the queue. A directory with an input script for another structure,
+for instance from an earlier version of this script, is left alone and reported.
+
 Some more information is available directly from the script, by
 ```
 ./run_calcs.py -h
