@@ -1598,10 +1598,14 @@ while (table[ib][0]-table[ia][0]) > toler:
         os.chdir(self.root)
     
 def add_lot_args(parser):
-    defbasis = [ "aug-cc-pvtz", "aug-cc-pvtz-pp", "aug-cc-pvqz", "def2-TZVPP", "def2-QZVPP" ]
-    parser.add_argument("-basis", "--basis", nargs="+", help="Basis set(s)", type=str, default=defbasis)
-    defmethod = [ "B3LYP", "WB97X", "HF", "B3LYP-D3BJ", "WB97X-D3BJ", "MP2", "ccsd(t)", "PWPB95-D3BJ" ]
-    parser.add_argument("-method","--method", nargs="+", help="QM method(s)", type=str, default=defmethod)
+    parser.add_argument("-method","--method", nargs="+", help="QM method(s), for instance MP2 or sapt2+. Required", type=str, default=None)
+    parser.add_argument("-basis", "--basis", nargs="+", help="Basis set(s), for instance aug-cc-pvtz. Required", type=str, default=None)
+
+def check_lot_args(parser, args):
+    '''Stop with a message if the method or the basis set is missing.'''
+    missing = [ flag for flag, value in [ ( "-method", args.method ), ( "-basis", args.basis ) ] if not value ]
+    if len(missing) > 0:
+        parser.error("please give %s" % " and ".join(missing))
 
 def parse_args():
     desc = """
@@ -1660,6 +1664,7 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     submit = "sbatch"
     parser.add_argument("-submit", "--submit", help="Command to submit to batch system, default "+submit, type=str, default=submit)
     args = parser.parse_args()
+    check_lot_args(parser, args)
     if args.verbose:
         print("Turning on debugging.")
     return args
@@ -1672,10 +1677,6 @@ if __name__ == "__main__":
     methods = args.method
     bases   = args.basis
     elements.get_atomprops()
-    if type(methods) == str:
-        methods = [ args.method ]
-    if type(bases) == str:
-        bases = [ args.basis ]
     act_mols   = Molecules()
     act_mols.read_default()
     print("Read molecule data for %d compounds" % act_mols.nmols())
