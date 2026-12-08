@@ -476,32 +476,16 @@ class Psi4jobs:
         else:
             outf.write("requested_scratch_root = None\n")
         outf.write("""def scratch_root_candidates():
-    candidates = []
+    # With -scratch only the directory asked for, otherwise the scratch
+    # directories the batch system gives in the environment.
     if requested_scratch_root is not None:
-        candidates.append(requested_scratch_root)
-    for env_name in ["SLURM_TMPDIR", "LOCAL_SCRATCH", "SCRATCH"]:
+        return [ requested_scratch_root ]
+    candidates = []
+    for env_name in ["SLURM_TMPDIR", "LOCAL_SCRATCH", "SCRATCH", "PDC_TMP", "TMPDIR", "TMP", "TEMP"]:
         raw = os.environ.get(env_name)
-        if raw:
+        if raw and not Path(raw) in candidates:
             candidates.append(Path(raw))
-    username = os.environ.get("USER") or os.environ.get("LOGNAME")
-    if username:
-        candidates.append(Path("/scratch") / username)
-    candidates.append(Path("/scratch"))
-    for env_name in ["PDC_TMP", "TMPDIR", "TMP", "TEMP"]:
-        raw = os.environ.get(env_name)
-        if raw:
-            candidates.append(Path(raw))
-    if username:
-        candidates.append(Path("/tmp") / username)
-    candidates.append(Path("/tmp"))
-
-    seen = set()
-    for candidate in candidates:
-        key = str(candidate)
-        if key in seen:
-            continue
-        seen.add(key)
-        yield candidate
+    return candidates
 
 def pick_scratch_parent():
     for candidate in scratch_root_candidates():
@@ -512,16 +496,22 @@ def pick_scratch_parent():
             probe_dir.rmdir()
             return scratch_parent.resolve()
         except OSError as err:
-            print("Skipping scratch candidate %s: %s" % (candidate, err), file=sys.stderr)
+            print("Cannot use scratch directory %s: %s" % (candidate, err), file=sys.stderr)
             continue
-    print("No writable scratch directory found; running in %s" % submit_dir, file=sys.stderr)
+    print("No scratch directory, running in %s" % submit_dir, file=sys.stderr)
     return None
 
 scratch_parent = pick_scratch_parent()
 use_local_scratch = scratch_parent is not None
 job_tag = Path(sys.argv[0]).stem or "psi4job"
 if use_local_scratch:
+    # The job ID keeps jobs on the same machine apart, the random
+    # part of the name calculations without one.
+    job_id = os.environ.get("SLURM_JOB_ID")
+    if job_id:
+        job_tag += "-job" + job_id
     workdir = Path(tempfile.mkdtemp(prefix=job_tag + "-", dir=str(scratch_parent)))
+    print("Scratch directory %s" % workdir, flush=True)
 else:
     workdir = submit_dir
 
@@ -1660,7 +1650,7 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-hours", "--hours", help="Amount of hours to queue for, default "+str(hours), type=int, default=hours)
     parser.add_argument("-dryrun", "--dryrun", help="Write scripts but do not perform the runs", action="store_true")
     parser.add_argument("-force" , "--force", help="Run optimization even though it may have been done before", action="store_true")
-    parser.add_argument("-scratch", "--scratch_dir", help="Scratch root for running each job. The generated job creates and tests a psi4_act directory under each candidate. If not given, it prefers host-local scratch paths: SLURM_TMPDIR, LOCAL_SCRATCH, SCRATCH, /scratch/$USER, and /scratch. Only after that does it try PDC_TMP, TMPDIR, /tmp/$USER, and /tmp before falling back to the submission directory. Results are copied back after the job finishes, then the local scratch work directory is deleted.", type=str, default=None)
+    parser.add_argument("-scratch", "--scratch_dir", help="Directory in which each job makes its own scratch directory, below psi4_act, named after the calculation and the Slurm job ID. Without this flag the first usable directory of the environment variables SLURM_TMPDIR, LOCAL_SCRATCH, SCRATCH, PDC_TMP, TMPDIR, TMP and TEMP is used. If there is none, the job runs in the directory of the calculation. Results are copied back after the job finishes, then the scratch directory is deleted.", type=str, default=None)
     submit = "sbatch"
     parser.add_argument("-submit", "--submit", help="Command to submit to batch system, default "+submit, type=str, default=submit)
     args = parser.parse_args()
