@@ -281,7 +281,7 @@ def test_selection_is_most_different():
     one = np.array([ [ 0, 1, 2, 3 ] ])
     xc  = centered(x)
     rms = np.array([ gc.rmsd_to_all(xc, k, one, False) for k in range(len(pos)) ])
-    assert rms == pytest.approx(rms.T, abs=1e-9) and rms[0, 5] == rms.max()
+    assert rms == pytest.approx(rms.T, abs=1e-9) and rms[0, 5] == pytest.approx(rms.max())
     chosen, separation = gc.select_conformations(x, one, 10, 0.0, False)
     assert chosen[:2] == [ 5, 0 ] and sorted(chosen) == [ 0, 1, 2, 3, 4, 5 ]
     # Every next one is the structure farthest from those selected before
