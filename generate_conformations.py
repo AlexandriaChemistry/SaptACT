@@ -448,8 +448,11 @@ def main(argv=None)->int:
     args = parse_args(argv)
     if not args.verbose:
         RDLogger.DisableLog("rdApp.*")
+    try:
+        names = read_selection(args.monomers)
+    except (OSError, UnicodeDecodeError) as err:
+        sys.exit("Cannot read the selection file %s: %s" % ( args.monomers, err.strerror if isinstance(err, OSError) and err.strerror else str(err) ))
     act_mols, compounds = act_utilities(args.compounds)
-    names = read_selection(args.monomers)
     print("There are %s in the selection %s" % ( count(len(names), "compound"), args.monomers ))
     print("Input structures from %s" % compounds)
     done, present, failed, fallback, inputonly = 0, 0, [], [], []
