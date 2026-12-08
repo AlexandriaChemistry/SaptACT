@@ -218,3 +218,104 @@ def test_scratch_not_usable(root, tmp_path):
     assert os.path.realpath(workdir) == os.path.realpath(confdir)
     assert ("Cannot use scratch directory %s" % blocked) in err
     assert not os.path.exists(tmp_path / "env" / "psi4_act")
+
+# ----------------------------------------------------------------------
+# The memory for Psi4, determined by the job script when it starts
+# ----------------------------------------------------------------------
+
+def memory_code(root, flags:list=[ "-conf" ])->str:
+    '''The memory check of the job script of the first conformation.'''
+    run_calcs(root, flags)
+    job = root / lot / "monomer-sp" / monomer / "0000" / "0000.py"
+    with open(job, "r") as inf:
+        content = inf.read()
+    assert "psi4.set_memory(int(psi4_mem))\n" in content
+    return content[content.index("memory_fraction = "):content.index("psi4_mem = psi4_memory()")]
+
+def memory_functions(root, flags:list=[ "-conf" ])->dict:
+    space = {}
+    exec("import os\nfrom pathlib import Path\n" + memory_code(root, flags), space)
+    return space
+
+def write_file(path, text:str):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as outf:
+        outf.write(text)
+
+def test_cgroup_version_2(root, tmp_path):
+    mem   = memory_functions(root)
+    group = "system.slice/slurmstepd.scope/job_4711/step_batch/user/task_0"
+    cg    = tmp_path / "cgroup"
+    write_file(tmp_path / "self", "0::/%s\n" % group)
+    # The job has a limit, the step and the task below it do not
+    write_file(cg / group / "memory.max", "max\n")
+    write_file(cg / "system.slice/slurmstepd.scope/job_4711/step_batch/memory.max", "max\n")
+    write_file(cg / "system.slice/slurmstepd.scope/job_4711/memory.max", "7449083904\n")
+    assert mem["cgroup_memory_limits"](str(tmp_path / "self"), str(cg)) == [ 7449083904 ]
+    # A lower limit further down counts too
+    write_file(cg / group / "memory.max", "1000000\n")
+    assert sorted(mem["cgroup_memory_limits"](str(tmp_path / "self"), str(cg))) == [ 1000000, 7449083904 ]
+    # Nothing outside the cgroup directory, and no file at all
+    write_file(tmp_path / "self", "0::/../../etc\n")
+    assert mem["cgroup_memory_limits"](str(tmp_path / "self"), str(cg)) == []
+    assert mem["cgroup_memory_limits"](str(tmp_path / "nosuch"), str(cg)) == []
+
+def test_cgroup_version_1(root, tmp_path):
+    mem = memory_functions(root)
+    cg  = tmp_path / "cgroup"
+    write_file(tmp_path / "self", "12:cpuset:/slurm/uid_1/job_4711\n4:memory:/slurm/uid_1/job_4711/step_batch\n")
+    write_file(cg / "memory/slurm/uid_1/job_4711/step_batch/memory.limit_in_bytes", "9223372036854771712\n")
+    write_file(cg / "memory/slurm/uid_1/job_4711/memory.limit_in_bytes", "8000000000\n")
+    write_file(cg / "memory/memory.limit_in_bytes", "9223372036854771712\n")
+    assert mem["cgroup_memory_limits"](str(tmp_path / "self"), str(cg)) == [ 8000000000 ]
+
+def test_slurm_memory(root):
+    mem = memory_functions(root)
+    assert mem["slurm_memory_limits"]({}) == []
+    assert mem["slurm_memory_limits"]({ "SLURM_MEM_PER_NODE": "7104" }) == [ 7104*1024**2 ]
+    assert mem["slurm_memory_limits"]({ "SLURM_MEM_PER_CPU": "888", "SLURM_CPUS_PER_TASK": "8" }) == [ 8*888*1024**2 ]
+    assert mem["slurm_memory_limits"]({ "SLURM_MEM_PER_CPU": "888" }) == [ 888*1024**2 ]
+    assert mem["slurm_memory_limits"]({ "SLURM_MEM_PER_NODE": "lots" }) == []
+
+def test_machine_memory(root, tmp_path):
+    mem = memory_functions(root)
+    write_file(tmp_path / "meminfo", "MemTotal:       16000000 kB\nMemFree:  100 kB\nMemAvailable:    8000000 kB\n")
+    assert mem["machine_memory"](str(tmp_path / "meminfo")) == [ 8000000*1024 ]
+    # Without /proc all memory of the machine
+    total = mem["machine_memory"](str(tmp_path / "nosuch"))
+    assert len(total) == 1 and total[0] > 1e8
+
+def test_psi4_memory(root):
+    mem = memory_functions(root)
+    assert mem["memory_fraction"] == 0.8 and mem["memory_limit"] is None
+    mem["cgroup_memory_limits"] = lambda: [ 7104*1024**2 ]
+    mem["slurm_memory_limits"]  = lambda: [ 8000*1024**2 ]
+    mem["machine_memory"]       = lambda: [ 200e9 ]
+    assert mem["psi4_memory"]() == pytest.approx(0.8*7104*1024**2)
+    # Nothing known
+    for name in [ "cgroup_memory_limits", "slurm_memory_limits", "machine_memory" ]:
+        mem[name] = lambda: []
+    assert mem["psi4_memory"]() == 1.0e9
+    # With -mem the memory per core is the most Psi4 gets, -memfrac
+    # changes the fraction
+    mem = memory_functions(root, [ "-conf", "-mem", "500", "-ncores", "4", "-memfrac", "0.5" ])
+    assert mem["memory_fraction"] == 0.5 and mem["memory_limit"] == 2.0e9
+    mem["cgroup_memory_limits"] = lambda: [ 100e9 ]
+    assert mem["psi4_memory"]() == pytest.approx(2.0e9)
+    mem["cgroup_memory_limits"] = lambda: [ 3e9 ]
+    assert mem["psi4_memory"]() == pytest.approx(1.5e9)
+
+def test_job_reports_memory(root, tmp_path):
+    confdir = scratch_setup(root, tmp_path, [ "-conf" ])
+    with open(os.path.join(confdir, "0000.py"), "r") as inf:
+        assert "psi4_mem = psi4_memory()" in inf.read()
+    run = subprocess.run([ sys.executable, "0000.py" ], cwd=confdir, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert "Memory for Psi4 " in run.stdout
+
+@pytest.mark.parametrize("flags", [ [ "-memfrac", "0" ], [ "-memfrac", "1.5" ], [ "-mem", "-1" ] ])
+def test_memory_flags(root, flags):
+    run = subprocess.run([ sys.executable, script, "-dryrun", "-monomers", "sel.dat",
+                           "-method", "MP2", "-basis", "aug-cc-pvtz", "-conf" ] + flags,
+                         cwd=root, capture_output=True, text=True)
+    assert run.returncode != 0 and "Traceback" not in run.stderr
