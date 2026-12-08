@@ -175,9 +175,11 @@ def test_fallback_keeps_chirality():
     assert gc.stereo(ala, x0*[ 1, 1, -1 ]) != gc.stereo(ala, x0)
 
 def test_input_structure_as_last_resort():
-    # Neither method keeps the planar atoms of this sulfine planar
+    # No embedded conformation has the bonds within this limit, with
+    # neither method. Which compounds end up here in practice, like this
+    # sulfine, depends on the random numbers of RDKit.
     mol = structure("3-sulfinylprop-1-ene")
-    x, stats = generate(mol)
+    x, stats = generate(mol, bondtol=1e-6)
     assert stats["method"] == gc.INPUT and stats["valid"] == 0 and stats["rmsd"] is None
     assert x.shape[0] == 1 and np.array_equal(x[0], mol.GetConformer().GetPositions())
     assert stats["bond"] == stats["angle"] == stats["improper"] == 0
