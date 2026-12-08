@@ -455,4 +455,11 @@ def test_command_line_errors(tmp_path):
                   [ "-monomers", "sel.dat", "-compounds", "nosuchdir" ] ]:
         run = run_script(args, cwd)
         assert run.returncode != 0 and not "Traceback" in run.stderr
+    # A selection file that is not there or is not text
+    open(os.path.join(cwd, "binary.dat"), "wb").write(bytes([ 0xff, 0xfe, 0x00, 0x80 ]))
+    os.mkdir(os.path.join(cwd, "adir"))
+    for selection in [ "nosuch.dat", "binary.dat", "adir" ]:
+        run = run_script([ "-monomers", selection ], cwd)
+        assert run.returncode != 0 and not "Traceback" in run.stderr
+        assert "Cannot read the selection file %s" % selection in run.stderr
     assert not os.path.exists(os.path.join(cwd, "conf"))
