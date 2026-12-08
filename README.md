@@ -12,7 +12,63 @@ The scripts use the Python modules and the compound database (*alexandria.json*)
 conda install -c alexandriachemistry -c conda-forge act-utilities
 ```
 The charge and multiplicity of the compounds are taken from that database, therefore the names of
-the compounds in your selection file have to be present in it.
+the compounds in your selection file have to be present in it. The script that generates
+conformations takes the structures of the compounds from ACT-utilities as well, for which
+you need a version that has them (a directory *COMPOUNDS* next to *alexandria.json*). Keep
+ACT-utilities up to date to get the latest compounds and structures.
+
+## Generating conformations of monomers
+The script *generate_conformations.py* makes different conformations of the compounds in a selection
+file, with one name per line:
+```
+./generate_conformations.py -monomers monomers.dat -nconf 100
+```
+All conformations of a compound are written to one file in sdf format, *conf/monomer/compound.sdf*,
+in which they are named *compound_0000*, *compound_0001* and so on. The atoms are in the order of the
+input structure. That is the structure of the compound in ACT-utilities, which is taken to be the
+equilibrium structure.
+
+The conformations are made by the distance geometry code of [RDKit](https://www.rdkit.org)
+(EmbedMultipleConfs) in three steps.
+- Ten times as many conformations as asked for are embedded (flag -ntry). RDKit is told to use
+  the bond lengths and angles of the input structure instead of its own ideal values, which can
+  differ by several percent. The bond lengths and angles in the result still vary somewhat
+  around these values, and all rotations around bonds occur, not just the energy minima.
+- Conformations in which a bond length deviates more than 5% or an angle more than 10% from the input
+  structure are discarded (flags -bondtol and -angletol). So are those in which an atom with three
+  neighbours that is planar in the input structure, with an improper dihedral between -5 and 5 degrees,
+  has an improper dihedral outside that range (flag -improper). Pyramidal atoms, like the nitrogen of
+  an amine, are not checked.
+- From the rest the conformations that differ most from each other are selected: each next one
+  is the conformation with the largest root mean square deviation (RMSD) from the nearest one
+  selected before. This stops at the number asked for, or when the remaining ones are all within
+  0.1 Angstrom of a selected conformation (flag -rmsd). Rigid compounds like water or benzene
+  therefore get one conformation, and many compounds less than asked for. With a larger value, for instance
+  -rmsd 0.5, only clearly different conformations are written, and with -rmsd 0 nothing is pruned
+  and you get the number asked for.
+
+For some compounds RDKit imposes a geometry that differs from the input structure, for instance a
+linear sulfur in a sulfine (C=S=O) or a planar amino group next to a double bond, such that none of
+the conformations is within the limits. For those the embedding is repeated with plain distance
+geometry, without the ideal geometries and the torsion preferences of RDKit; the script then checks
+itself that the chirality is that of the input structure. If that does not give any conformation
+within the limits either, the input structure is written as the only conformation. The compounds
+for which this happened are listed at the end.
+
+The RMSD is computed after superposition, for all atoms except the hydrogens on carbon. Equivalent
+atoms may swap places, for instance the oxygens of a nitro group, such that the same conformation
+with another numbering is not counted twice. Mirror images have the same energy, hence only one
+of each pair is kept unless you use the flag -mirror.
+
+For each compound the script prints how many conformations were written and how far apart they are.
+Compounds without any conformation are listed at the end, with the reason on their own line: the
+name is not in *alexandria.json* or RDKit cannot interpret the structure. Compounds that have a file
+with conformations from an earlier run are skipped, use -force to replace these. The result is the same every time unless you change the
+random number seed (flag -seed). See
+```
+./generate_conformations.py -h
+```
+for all flags.
 
 ## Performing calculations
 You need to prepare a selection file that looks like
@@ -201,7 +257,7 @@ for more information.
 
 ## Tests
 The directory *tests* has tests of the reader of Psi4 log files (*psi4reader.py*), of the results database and of the molprop writer (*molprop_writer.py*), on a few small
-Psi4 calculations. Run them with
+Psi4 calculations, and of the script that generates conformations. Run them with
 ```
 pytest tests
 ```
