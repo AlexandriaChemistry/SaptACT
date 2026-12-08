@@ -143,3 +143,13 @@ def test_read_sdf_structures(tmp_path):
     assert structures[0][1] == [ "O", "H", "H" ]
     # Coordinates that run into each other
     assert structures[1][2][1] == [ -1234.5678, -9999.9999, -0.468 ]
+
+@pytest.mark.parametrize("given, missing", [ ( [], "-method and -basis" ),
+                                             ( [ "-method", "MP2" ], "-basis" ),
+                                             ( [ "-basis", "aug-cc-pvtz" ], "-method" ) ])
+def test_level_of_theory_required(root, given, missing):
+    run = subprocess.run([ sys.executable, script, "-dryrun", "-monomers", "sel.dat" ] + given,
+                         cwd=root, capture_output=True, text=True)
+    assert run.returncode == 2
+    assert ("error: please give %s" % missing) in run.stderr
+    assert not os.path.isdir(root / lot)

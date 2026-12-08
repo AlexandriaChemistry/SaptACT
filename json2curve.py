@@ -4,7 +4,7 @@ import argparse, copy, os, json, glob, math, sys, xmltodict
 # From ACT-utilities
 from mol_csv_api import Molecules
 # Local code
-from run_calcs import add_lot_args, get_dimer_selection
+from run_calcs import add_lot_args, check_lot_args, get_dimer_selection
 
 Hartree = 2625.5
 minstr  = "min"
@@ -22,6 +22,7 @@ def parse():
     parser.add_argument("-newdist", "--newdist", help="Generate csv file with minimum and maximum distance between monomers", type=str, default=None)
 
     args = parser.parse_args()
+    check_lot_args(parser, args)
     return args
 
 def doplot(xvgf:str, pdff:str):

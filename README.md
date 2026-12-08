@@ -85,20 +85,20 @@ and so on. You also need to make sure that either the monomers are in the xyz/mo
 
 Then, you can run the script
 ```
-./run_calcs.py -v -ncore 32 -hours 48 -dimers sample.dat -ndist 3 -mindist 0.95 -maxdist 1.05 -norient 4 
+./run_calcs.py -v -ncore 32 -hours 48 -method sapt2+ -basis aug-cc-pvdz -dimers sample.dat -ndist 3 -mindist 0.95 -maxdist 1.05 -norient 4 
 ```
 This will create a subdirectory method-basisset/dimer-scans in which you find the results sorted by dimer name.
 The above command line will generate 4 sets of random rotations of the two molecules and place them at three distances along
 the vector connecting the nearest two atoms in the dimer. The distances are determined from the sum of the Van der Waals radii
 of the two closest atoms and then scaled by the factors indicated, in this case 0.95, 1.0, 1.05. The command should give you
-3 x 4 calculations per dimer. Note that you can change the SAPT level of theory by using the -method and -basis flags.
+3 x 4 calculations per dimer. The level of theory is given by the -method and -basis flags, which are required; each may have more than one value.
 
 
 Alternatively, you prepare your own structures of dimers that you put in a "user" directory.
 In that case the filenames should correspond to monomer1#monomer2xxx.pdb where xxx is a number. 
 The selection file remains the same, but you have to use a slightly different command line to do the SAPT calculations:
 ```
-./run_calcs.py -v -ncore 32 -hours 48 -dimers sample.dat -user 
+./run_calcs.py -v -ncore 32 -hours 48 -method sapt2+ -basis aug-cc-pvdz -dimers sample.dat -user 
 ```
 
 For monomers the script computes the structure in xyz/monomers, or, with -conf, all conformations
