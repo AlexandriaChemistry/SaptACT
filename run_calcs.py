@@ -139,28 +139,66 @@ def get_xyz(basename:str, resetCOM:bool, atomprops:dict):
         natom  = int(lines[0])
         elem   = []
         coords = []
-        com    = [ 0.0, 0.0, 0.0 ]
-        tmass  = 0
         for i in range(natom):
             www = lines[i+2].strip().split()
             elem.append(www[0])
-            thiscoord = [ float(www[1]), float(www[2]), float(www[3]) ]
-            coords.append(thiscoord)
-            mymass = 0
-            if www[0] in atomprops:
-                mymass = atomprops[www[0]]["mass"]
-                tmass += mymass
-            for m in range(3):
-                com[m] += mymass*thiscoord[m]
-        if resetCOM and tmass > 0:
-            for m in range(3):
-                com[m] /= tmass
-            for xx in coords:
-                for m in range(3):
-                    xx[m] -= com[m]
+            coords.append([ float(www[1]), float(www[2]), float(www[3]) ])
+        if resetCOM:
+            reset_com(elem, coords, atomprops)
         return elem, coords
     sys.exit("Cannot interpret %s" % xyz)
     return None, None
+
+def reset_com(elem:list, coords:list, atomprops:dict):
+    '''Put the center of mass of the atoms at the origin.'''
+    com    = [ 0.0, 0.0, 0.0 ]
+    tmass  = 0
+    for i in range(len(elem)):
+        mymass = 0
+        if elem[i] in atomprops:
+            mymass = atomprops[elem[i]]["mass"]
+            tmass += mymass
+        for m in range(3):
+            com[m] += mymass*coords[i][m]
+    if tmass > 0:
+        for m in range(3):
+            com[m] /= tmass
+        for xx in coords:
+            for m in range(3):
+                xx[m] -= com[m]
+
+def read_sdf_structures(filename:str)->list:
+    '''The structures in a file in sdf format (V2000), as written by
+    generate_conformations.py: a list of (name, elements, coordinates).'''
+    structures = []
+    with open(filename, "r") as inf:
+        lines = inf.read().splitlines()
+    i = 0
+    while i < len(lines):
+        if len(lines[i].strip()) == 0 and i+3 >= len(lines):
+            break
+        if i+3 >= len(lines):
+            sys.exit("Incomplete structure at line %d of %s" % ( i+1, filename ))
+        name   = lines[i].strip()
+        counts = lines[i+3]
+        if counts.find("V2000") < 0:
+            sys.exit("Structure %s in %s is not in V2000 format" % ( name, filename ))
+        natom  = int(counts[0:3])
+        elem   = []
+        coords = []
+        for line in lines[i+4:i+4+natom]:
+            # Fixed columns, coordinates may run into each other
+            coords.append([ float(line[0:10]), float(line[10:20]), float(line[20:30]) ])
+            elem.append(line[31:34].strip())
+        if len(elem) != natom:
+            sys.exit("Incomplete structure %s in %s" % ( name, filename ))
+        structures.append(( name, elem, coords ))
+        # On to the next structure
+        i += 4 + natom
+        while i < len(lines) and not lines[i].startswith("$$$$"):
+            i += 1
+        i += 1
+    return structures
 
 def orient(labels:list, coords:list, alpha:float, beta:float, gamma:float):
     # The rotation matrix, Maple output
@@ -391,7 +429,9 @@ class Psi4jobs:
         self.esp         = args.esp
         self.fixed_geometry = args.fixed_geometry
         self.frequency   = args.frequency
-        self.nconf       = args.nconf
+        self.confdir     = args.conformations
+        if self.confdir is not None:
+            self.confdir = os.path.abspath(self.confdir)
         self.userfile_list = args.userfile_list
         self.root        = os.getcwd()
         self.verbose     = args.verbose
@@ -1372,7 +1412,7 @@ while (table[ib][0]-table[ia][0]) > toler:
         curdir = os.getcwd()
         os.makedirs(monomer, exist_ok=True)
         os.chdir(monomer)
-        if self.nconf == 1:
+        if self.confdir is None:
             # One calculation of the structure in xyz/monomers
             label1, xyz1 = get_xyz(monomer, True, elements.atomprops)
             if label1 and len(label1) > 0:
@@ -1389,46 +1429,40 @@ while (table[ib][0]-table[ia][0]) > toler:
         # Back to where we started before this job
         os.chdir(curdir)
 
-    def conformation_files(self, monomer:str)->list:
-        '''The structure files of the conformations of a monomer in
-        gromacs/monomer/index/index.xyz, sorted by index, at most nconf
-        of them unless nconf is zero.'''
-        confdir = os.path.join(self.root, "gromacs", monomer)
-        if not os.path.isdir(confdir):
-            print("No conformations for %s in %s" % ( monomer, confdir ))
+    def conformations(self, monomer:str)->list:
+        '''The conformations of a monomer in the file monomer.sdf in the
+        conformation directory, as (name, elements, coordinates) with the
+        center of mass at the origin.'''
+        filename = os.path.join(self.confdir, monomer + ".sdf")
+        if not os.path.isfile(filename):
+            print("No conformations for %s: there is no file %s" % ( monomer, filename ))
             return []
-        xyzs = []
-        for index in sorted(os.listdir(confdir)):
-            xyz = os.path.join(confdir, index, f"{index}.xyz")
-            if os.path.isfile(xyz):
-                xyzs.append(xyz)
-        if self.nconf > 0:
-            xyzs = xyzs[:self.nconf]
-        return xyzs
+        structures = read_sdf_structures(filename)
+        for name, label, xyz in structures:
+            reset_com(label, xyz, elements.atomprops)
+        return structures
 
     def run_monomer_series(self, monomer:str, charge:int, mult:int):
         '''Calculations for the conformations of a monomer, which are run one
         after the other by one job, the series script. Conformation i (counted
-        from zero, in the order of gromacs/monomer) goes into directory i, as
-        0000, 0001 and so on. Calculations that have finished are skipped, so
-        that calling this again continues a series that was stopped.'''
-        xyzs      = self.conformation_files(monomer)
+        from zero, in the order of the file with conformations) goes into
+        directory i, as 0000, 0001 and so on. Calculations that have finished
+        are skipped, so that calling this again continues a series that was
+        stopped.'''
+        xyzs      = self.conformations(monomer)
         todo      = []
         nfinished = 0
         nother    = 0
         for i in range(len(xyzs)):
             name = ("%04d" % i)
-            label1, xyz1 = get_xyz(xyzs[i], True, elements.atomprops)
-            if not label1 or len(label1) == 0:
-                print(f"Problem reading {xyzs[i]}. Got label {label1}")
-                continue
+            confname, label1, xyz1 = xyzs[i]
             if os.path.isdir(name):
                 # Do not touch a calculation of another structure, for
-                # instance one made by an earlier version of this script.
+                # instance one made from an earlier set of conformations.
                 old = script_geometry(os.path.join(name, name + ".py"))
                 if old is not None and old != self.geometry_lines(charge, mult, label1, xyz1):
                     print("Directory %s/%s holds another structure than %s, it is left alone" %
-                          ( monomer, name, xyzs[i] ))
+                          ( monomer, name, confname ))
                     nother += 1
                     continue
                 if conformation_finished(name, name, self.optimize):
@@ -1603,8 +1637,8 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-point_density", "--point_density", help="Target candidate-point density on each atom sphere in points/Angstrom^2 for ESP shell generation. Default "+str(DEFAULT_POINT_DENSITY), type=float, default=DEFAULT_POINT_DENSITY)
     parser.add_argument("-min_point_distance", "--min_point_distance", help="Global minimum separation in Angstrom used to thin surviving ESP shell points. Default "+str(DEFAULT_MIN_POINT_DISTANCE), type=float, default=DEFAULT_MIN_POINT_DISTANCE)
     parser.add_argument("-freq", "--frequency", help="Compute frequencies. This will also optimize the geometry, only for monomers", action="store_true")
-    nconf = 1
-    parser.add_argument("-nconf", "--nconf", help="Number of conformations for each monomer, taken in order from gromacs/compound, zero means all available conformations. With one, the structure in xyz/monomers is used. With more than one, a single job per monomer, the script compound-series.py, runs the calculations one after the other. Calling this script again with the same flags continues a series that was stopped, for instance by the time limit (-hours is for the whole series): finished calculations are skipped, the series is not submitted again while its job is in the queue. Default "+str(nconf), type=int, default=nconf)
+    confdir = os.path.join("conf", "monomer")
+    parser.add_argument("-conf", "--conformations", help="Compute the conformations of each monomer in the file compound.sdf in this directory, as written by generate_conformations.py, instead of the structure in xyz/monomers. Without a directory "+confdir+" is used. A single job per monomer, the script compound-series.py, runs the calculations one after the other. Calling this script again with the same flags continues a series that was stopped, for instance by the time limit (-hours is for the whole series): finished calculations are skipped, the series is not submitted again while its job is in the queue.", nargs="?", const=confdir, default=None, type=str)
     ndist   = 1
     parser.add_argument("-ndist", "--ndist", help="Number of dimer distances to compute, see helptext. Default "+str(ndist), type=int, default=ndist)
     mindist = 2.5
