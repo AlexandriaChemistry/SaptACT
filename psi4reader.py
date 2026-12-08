@@ -325,16 +325,14 @@ class Psi4Reader:
         # And, in some cases, two more lines.
         if self.logLines[index].find("Center") > 0:
             index += 2
-        doneAtoms = False
-        igeom  = index
-        while index < len(self.logLines) and not doneAtoms and xUnitFactor:
-            line = self.logLines[index].strip()
-            atom = lineToAtom(line, 4, xUnitFactor)
-            if len(atom.keys()) == 2:
-                logcoords.append(atom)
-                index += 1
-            elif index > igeom:
-                doneAtoms = True
+        # The atoms follow, up to the first line that is not an atom. A
+        # log file of a calculation that was killed may end halfway.
+        while index < min(end, len(self.logLines)) and xUnitFactor:
+            atom = lineToAtom(self.logLines[index].strip(), 4, xUnitFactor)
+            if len(atom.keys()) != 2:
+                break
+            logcoords.append(atom)
+            index += 1
         return index, logcoords
 
     def read_opt_log(self, compounds:list, monoq:dict)->bool:

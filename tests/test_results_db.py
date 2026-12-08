@@ -146,6 +146,43 @@ def test_reader_rejects_what_is_not_correct(tree):
                                      [ "water" ], monoq, "none", "water")
     assert results is None
 
+def test_reader_stops_in_truncated_geometry(tree):
+    # A calculation that is killed, for instance for lack of memory, may
+    # leave a log file that ends in the table of the geometry, even
+    # halfway an atom. The reader used to loop forever on those.
+    import signal
+    def too_long(signum, frame):
+        raise TimeoutError("the reader does not stop")
+    previous = signal.signal(signal.SIGALRM, too_long)
+    try:
+        for reldir, lot, calc, system, index in calc_dirs(tree):
+            logfile = os.path.join(tree, reldir, index + ".log.gz")
+            lines   = p4r.read_log_lines(logfile)
+            start   = [ i for i, line in enumerate(lines) if "Geometry (in " in line ][0]
+            for end in range(start, start + 12):
+                for last in [ None, lines[end].split()[0] if lines[end].split() else "" ]:
+                    cut = lines[:end] + ([] if last is None else [ last ])
+                    signal.alarm(10)
+                    results, msgs = p4r.read_psi4_log(logfile, lot, calc, system.split("#"), monoq,
+                                                     index, system, lines=cut)
+                    signal.alarm(0)
+                    assert results is None, ( reldir, end, last )
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+def test_read_geometry_stops_at_end(tree):
+    # Only the lines before end count, also for the atoms
+    reldir  = os.path.join("MP2-aug-cc-pvtz", "monomer-sp", "water", "0401")
+    logfile = os.path.join(tree, reldir, "0401.log.gz")
+    reader  = p4r.Psi4Reader("MP2-aug-cc-pvtz", "0401", "water")
+    reader.set_log(p4r.read_log_lines(logfile), logfile)
+    start   = [ i for i, line in enumerate(reader.logLines) if "Geometry (in " in line ][0]
+    index, coords = reader.read_geometry(start)
+    assert len(coords) == 3
+    index, coords = reader.read_geometry(start, index - 1)
+    assert len(coords) == 2
+
 def test_sapt_level_for_any_basis_set(tree):
     logfile = os.path.join(tree, sapt, "0201", "0201.log.gz")
     results, msgs = p4r.read_psi4_log(logfile, "sapt2+-aug-cc-pvtz", "scans", [ "methanol", "water" ],
