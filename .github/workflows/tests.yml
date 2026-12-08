@@ -5,8 +5,9 @@ on:
   pull_request:
 jobs:
   # The reader of Psi4 log files and the results database with zstd from
-  # the standard library of Python. Without ACT-utilities, hence the test
-  # that takes the compounds from alexandria.json is skipped here.
+  # the standard library of Python. Without ACT-utilities and RDKit, hence
+  # the test that takes the compounds from alexandria.json and the tests of
+  # generate_conformations.py are skipped here.
   python:
     runs-on: ubuntu-latest
     env:
