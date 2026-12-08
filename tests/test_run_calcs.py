@@ -153,3 +153,68 @@ def test_level_of_theory_required(root, given, missing):
     assert run.returncode == 2
     assert ("error: please give %s" % missing) in run.stderr
     assert not os.path.isdir(root / lot)
+
+def scratch_setup(root, tmp_path, flags:list)->str:
+    # The part of a job script that picks the scratch directory, which
+    # runs without Psi4. It prints the directory it works in.
+    run_calcs(root, flags)
+    job = root / lot / "monomer-sp" / monomer / "0000" / "0000.py"
+    with open(job, "r") as inf:
+        content = inf.read()
+    setup = "import atexit, os, shutil, sys, tempfile\nfrom pathlib import Path\n"
+    setup += content[content.index("submit_dir = "):content.index("import numpy")]
+    setup += "print('WORKDIR', workdir)\n"
+    # In place of the job script, whose name gives that of the scratch directory
+    with open(job, "w") as outf:
+        outf.write(setup)
+    return str(job.parent)
+
+def run_setup(confdir:str, env_extra:dict)->tuple:
+    env = { k: v for k, v in os.environ.items()
+            if not k in [ "SLURM_TMPDIR", "LOCAL_SCRATCH", "SCRATCH", "PDC_TMP", "TMPDIR", "TMP", "TEMP",
+                          "SLURM_JOB_ID", "SLURM_SUBMIT_DIR" ] }
+    env.update(env_extra)
+    run = subprocess.run([ sys.executable, "0000.py" ], cwd=confdir, env=env, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    workdir = [ line.split()[1] for line in run.stdout.splitlines() if line.startswith("WORKDIR") ][0]
+    return workdir, run.stderr
+
+@pytest.mark.parametrize("flag, env, expect", [
+        # The scratch directory of the environment, with the job ID
+        ( False, { "SCRATCH": "env" }, "env" ),
+        # Nothing in the environment: in the directory of the calculation
+        ( False, {}, None ),
+        # Only the directory asked for
+        ( True, { "SCRATCH": "env" }, "asked" ) ])
+def test_scratch_directory(root, tmp_path, flag, env, expect):
+    asked = tmp_path / "asked"
+    os.makedirs(asked)
+    os.makedirs(tmp_path / "env")
+    flags = [ "-conf" ]
+    if flag:
+        flags += [ "-scratch", str(asked) ]
+    confdir = scratch_setup(root, tmp_path, flags)
+    env = { k: str(tmp_path / v) for k, v in env.items() }
+    env["SLURM_JOB_ID"] = "4711"
+    workdir, err = run_setup(confdir, env)
+    if expect is None:
+        assert os.path.realpath(workdir) == os.path.realpath(confdir)
+        assert "No scratch directory" in err
+    else:
+        parent = os.path.realpath(str(tmp_path / expect / "psi4_act"))
+        assert os.path.dirname(os.path.realpath(workdir)) == parent
+        assert os.path.basename(workdir).startswith("0000-job4711-")
+        # Removed at the end of the job
+        assert not os.path.exists(workdir)
+
+def test_scratch_not_usable(root, tmp_path):
+    # A directory asked for that cannot be used: no other one is tried
+    blocked = tmp_path / "blocked"
+    with open(blocked, "w") as outf:
+        outf.write("a file, not a directory\n")
+    os.makedirs(tmp_path / "env")
+    confdir = scratch_setup(root, tmp_path, [ "-conf", "-scratch", str(blocked) ])
+    workdir, err = run_setup(confdir, { "SCRATCH": str(tmp_path / "env") })
+    assert os.path.realpath(workdir) == os.path.realpath(confdir)
+    assert ("Cannot use scratch directory %s" % blocked) in err
+    assert not os.path.exists(tmp_path / "env" / "psi4_act")
