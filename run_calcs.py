@@ -419,6 +419,7 @@ class Psi4jobs:
         self.method      = None
         self.basis       = None
         self.memory      = args.memory
+        self.memfrac     = args.memfrac
         self.ncores      = args.ncores
         self.hours       = args.hours
         self.frozen_core = args.frozen_core
@@ -557,6 +558,91 @@ if use_local_scratch:
 else:
     psi4_scratch = workdir
 """)
+        self.write_memory_check(outf)
+
+    def write_memory_check(self, outf):
+        # Psi4 gets a fraction of the memory the job may use, which is
+        # known only when it runs.
+        limit = None
+        if self.memory > 0:
+            limit = self.memory*self.ncores*1.0e6
+        outf.write("memory_fraction = %g\n" % self.memfrac)
+        outf.write("memory_limit    = %r\n" % limit)
+        outf.write("""def cgroup_memory_limits(cgroup_file="/proc/self/cgroup", cgroup_root="/sys/fs/cgroup"):
+    # The memory limits (bytes) of the control group of this process and
+    # of the groups above it. Slurm kills a job that exceeds them.
+    limits = []
+    try:
+        with open(cgroup_file, "r") as inf:
+            lines = inf.read().splitlines()
+    except OSError:
+        return limits
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        if parts[1] == "":
+            # Version 2
+            top, filename = Path(cgroup_root), "memory.max"
+        elif "memory" in parts[1].split(","):
+            top, filename = Path(cgroup_root) / "memory", "memory.limit_in_bytes"
+        else:
+            continue
+        group = top / parts[2].lstrip("/")
+        while True:
+            try:
+                with open(group / filename, "r") as inf:
+                    value = inf.read().strip()
+                # Without a limit version 2 says max, version 1 a huge number
+                if value.isdigit() and int(value) < 2**60:
+                    limits.append(int(value))
+            except OSError:
+                pass
+            if group == top or not top in group.parents:
+                break
+            group = group.parent
+    return limits
+
+def slurm_memory_limits(env=os.environ):
+    # The memory (bytes) Slurm gave the job, in MB in the environment
+    limits = []
+    try:
+        if env.get("SLURM_MEM_PER_NODE"):
+            limits.append(int(env["SLURM_MEM_PER_NODE"])*1024**2)
+        elif env.get("SLURM_MEM_PER_CPU"):
+            ncpu = env.get("SLURM_CPUS_PER_TASK") or env.get("SLURM_CPUS_ON_NODE") or "1"
+            limits.append(int(env["SLURM_MEM_PER_CPU"])*int(ncpu)*1024**2)
+    except ValueError:
+        pass
+    return limits
+
+def machine_memory(meminfo="/proc/meminfo"):
+    # The memory (bytes) available on the machine, or all of it if that
+    # is not known
+    try:
+        with open(meminfo, "r") as inf:
+            for line in inf:
+                if line.startswith("MemAvailable:"):
+                    return [ int(line.split()[1])*1024 ]
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        return [ os.sysconf("SC_PHYS_PAGES")*os.sysconf("SC_PAGE_SIZE") ]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+def psi4_memory():
+    # A fraction of the lowest of the limits, and not more than asked for
+    limits = cgroup_memory_limits() + slurm_memory_limits() + machine_memory()
+    if memory_limit is not None:
+        limits.append(memory_limit/memory_fraction)
+    if not limits:
+        return 1.0e9
+    return memory_fraction*min(limits)
+
+psi4_mem = psi4_memory()
+print("Memory for Psi4 %.1f GB" % ( psi4_mem/1.0e9 ), flush=True)
+""")
 
     def write_sbatch_header(self, outf, jobname:str=None):
         outf.write("#SBATCH -t %d:00:00\n" % self.hours)
@@ -637,7 +723,7 @@ else:
             outf.write("'%s': %d" % ( pp, p4iopt[pp] ))
         outf.write("})\n")
 
-        outf.write("psi4.set_memory(%.0f)\n" % (self.memory*self.ncores*1.0e6))
+        outf.write("psi4.set_memory(int(psi4_mem))\n")
         outf.write("psi4_io = psi4.core.IOManager.shared_object()\n")
         outf.write("psi4_io.set_default_path(str(psi4_scratch))\n")
         outf.write("psi4.core.set_output_file(str(workdir / %r), False)\n" % outfile)
@@ -1243,7 +1329,6 @@ while (table[ib][0]-table[ia][0]) > toler:
         else:
             norient  = args.norient
         ncores   = args.ncores
-        memory   = args.memory
         if norient == 0:
             label1, xyz1, label2, xyz2 = get_monomers(self.root, userfile, dimer["mon1"], dimer["nat1"], dimer["mon2"], dimer["nat2"])
             if None == label1 or None == label2:
@@ -1644,8 +1729,10 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-norient", "--norient", help="Number of dimer orientation to compute, see help text. Default "+str(norient), type=int, default=norient)
     ncores = 4
     parser.add_argument("-ncores", "--ncores", help="Number of cores to use for each calculation, default "+str(ncores), type=int, default=ncores)
-    memory = 3000
-    parser.add_argument("-mem", "--memory", help="Memory per core to use for each calculation, default "+str(memory)+" Mb", type=int, default=memory)
+    memory = 0
+    parser.add_argument("-mem", "--memory", help="Largest amount of memory per core (MB) for each calculation. By default the job script gives Psi4 the fraction -memfrac of the memory the job may use, which it determines when it starts: the lowest of the limit of its control group (which Slurm enforces), the memory Slurm gave the job and the memory available on the machine. Use this flag to run several calculations at the same time on a machine without Slurm. Default "+str(memory)+", no limit", type=int, default=memory)
+    memfrac = 0.8
+    parser.add_argument("-memfrac", "--memfrac", help="Fraction of the memory the job may use that Psi4 gets, the rest is a margin since Psi4 uses more than it is told. Default "+str(memfrac), type=float, default=memfrac)
     hours = 24
     parser.add_argument("-hours", "--hours", help="Amount of hours to queue for, default "+str(hours), type=int, default=hours)
     parser.add_argument("-dryrun", "--dryrun", help="Write scripts but do not perform the runs", action="store_true")
@@ -1655,6 +1742,10 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-submit", "--submit", help="Command to submit to batch system, default "+submit, type=str, default=submit)
     args = parser.parse_args()
     check_lot_args(parser, args)
+    if not 0 < args.memfrac <= 1:
+        parser.error("-memfrac should be larger than 0 and at most 1")
+    if args.memory < 0:
+        parser.error("-mem cannot be negative")
     if args.verbose:
         print("Turning on debugging.")
     return args

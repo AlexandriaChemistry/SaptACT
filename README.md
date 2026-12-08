@@ -117,6 +117,13 @@ in the queue. When there are more conformations in the file than before, the new
 series. A directory with an input script for another structure, for instance from an earlier set of
 conformations, is left alone and reported.
 
+The memory for Psi4 is determined by each job when it starts: 80% (flag -memfrac) of the lowest of
+the memory limit of its control group, which is what Slurm enforces, the memory Slurm gave the job
+and the memory available on the machine. The job prints the amount. On a shared partition, such as
+on dardel, the memory comes with the cores, so use more cores (flag -ncores) for a larger calculation,
+or add a memory request when submitting, e.g. `sbatch --mem=28G compound-series.py`. On a machine without
+Slurm, where several calculations may run at the same time, limit the memory per core (MB) with -mem.
+
 Some more information is available directly from the script, by
 ```
 ./run_calcs.py -h
