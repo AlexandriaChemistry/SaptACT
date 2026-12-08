@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-import argparse, copy, os, glob, math, shutil, sys
+import argparse, copy, os, glob, inspect, math, shutil, subprocess, sys
 import random as rnd
 from pathlib import Path
 # From ACT-utilities
@@ -306,7 +306,74 @@ def next_idir(idir:int):
         idir += 1
         my_idir = ("%04d" % idir)
     return idir, my_idir
-    
+
+def conformation_finished(confdir:str, name:str, optimize:bool)->bool:
+    '''Whether the calculation name in directory confdir has finished: an
+    optimization has written name-output.xyz, other calculations write the
+    energy to name.out at the end.'''
+    if optimize:
+        path = os.path.join(confdir, name + "-output.xyz")
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    path = os.path.join(confdir, name + ".out")
+    if not os.path.isfile(path):
+        return False
+    with open(path, "r") as inf:
+        for line in inf:
+            if line.startswith("Energy"):
+                return True
+    return False
+
+def script_geometry(script:str)->list:
+    '''The lines of the geometry in a job script of a monomer, or None.'''
+    try:
+        with open(script, "r") as inf:
+            lines = inf.read().splitlines()
+    except OSError:
+        return None
+    start = 'geometry= """'
+    if not start in lines:
+        return None
+    first = lines.index(start) + 1
+    last  = first
+    while last < len(lines) and lines[last] != '"""':
+        last += 1
+    return lines[first:last]
+
+# The part of a series script after the list of calculations, see
+# Psi4jobs.write_series_script.
+series_body = '''
+def series_dir():
+    # Under Slurm the script runs from a copy, so look for the calculations
+    # in the directory the job was submitted from, next to the script
+    # and in the directory it was written in.
+    candidates = [ os.environ.get("SLURM_SUBMIT_DIR"),
+                   os.path.dirname(os.path.abspath(__file__)), written_in ]
+    for candidate in candidates:
+        if candidate and os.path.isdir(os.path.join(candidate, names[0])):
+            return os.path.abspath(candidate)
+    sys.exit("Cannot find the directory %s of the first calculation" % names[0])
+
+here = series_dir()
+nrun = nfail = nskip = 0
+for name in names:
+    confdir = os.path.join(here, name)
+    if conformation_finished(confdir, name, optimize):
+        nskip += 1
+        continue
+    print("Running %s" % os.path.join(confdir, name + ".py"), flush=True)
+    env = dict(os.environ)
+    # The job script copies its results back to this directory
+    env["SLURM_SUBMIT_DIR"] = confdir
+    subprocess.run([ sys.executable, name + ".py" ], cwd=confdir, env=env)
+    if conformation_finished(confdir, name, optimize):
+        nrun += 1
+    else:
+        nfail += 1
+        print("The calculation in %s did not finish" % confdir, flush=True)
+print("%d calculations finished, %d did not finish, %d had finished before" %
+      ( nrun, nfail, nskip ), flush=True)
+'''
+
 
 class Psi4jobs:
     '''Class to manage jobs run using the Psi4 software on HPC cluster'''
@@ -461,10 +528,11 @@ else:
     psi4_scratch = workdir
 """)
 
-    def write_job_header(self, outf, outfile:str, mult:int):
-        outf.write("#!/usr/bin/env python3\n")
+    def write_sbatch_header(self, outf, jobname:str=None):
         outf.write("#SBATCH -t %d:00:00\n" % self.hours)
         outf.write("#SBATCH -c %d\n" % self.ncores)
+        if jobname:
+            outf.write("#SBATCH -J %s\n" % jobname)
         sn = "SNIC_RESOURCE"
         if sn in os.environ:
             outf.write("#SBATCH -A naiss2025-3-3\n")
@@ -472,6 +540,10 @@ else:
                 outf.write("#SBATCH -p shared\n")
         else:
             outf.write("#SBATCH -p CLUSTER,CLUSTER-AMD\n")
+
+    def write_job_header(self, outf, outfile:str, mult:int):
+        outf.write("#!/usr/bin/env python3\n")
+        self.write_sbatch_header(outf)
         outf.write("import atexit\n")
         outf.write("import os, shutil, sys, tempfile\n")
         outf.write("from pathlib import Path\n")
@@ -1036,6 +1108,17 @@ while (table[ib][0]-table[ia][0]) > toler:
 
         write_combined_grid("grid.dat", coords, all_shell_points)
 
+    def geometry_lines(self, q1:int, m1:int, label1:list, xyz1ori:list)->list:
+        '''The lines of the geometry in the input script of a monomer.'''
+        lines = [ " %d %d" % (q1, m1) ]
+        for i in range(len(label1)):
+            lines.append(" %s %s %s %s" % ( label1[i], xyz1ori[i][0],
+                                            xyz1ori[i][1], xyz1ori[i][2] ))
+        if self.esp:
+            # See https://github.com/psi4/psi4/issues/2964
+            lines += [ " noreorient", " nocom", " symmetry c1" ]
+        return lines
+
     def write_monomer_input(self, myname:str, q1:int, m1:int, label1:list, xyz1ori:list)->str:
         if not label1 or len(label1) == 0:
             print("Incorrect input to write_monomer_input")
@@ -1046,19 +1129,13 @@ while (table[ib][0]-table[ia][0]) > toler:
             self.write_job_header(outf, outfile, m1)
             extrabasis = {}
             outf.write("geometry= \"\"\"\n")
-            outf.write(" %d %d\n" % (q1, m1))
+            for line in self.geometry_lines(q1, m1, label1, xyz1ori):
+                outf.write(line + "\n")
+            outf.write("\"\"\"\n")
             for i in range(len(label1)):
-                outf.write(" %s %s %s %s\n" % ( label1[i], xyz1ori[i][0],
-                                                xyz1ori[i][1], xyz1ori[i][2] ))
                 if basis in special_basis and label1[i] in special_basis[basis]:
                     extrabasis[label1[i]] = 1
                     shutil.copy(("%s/basis/%s.gbs" % (self.root, special_basis[basis][label1[i]])), ".")
-            if self.esp:
-                # See https://github.com/psi4/psi4/issues/2964
-                outf.write(" noreorient\n")
-                outf.write(" nocom\n")
-                outf.write(" symmetry c1\n")
-            outf.write("\"\"\"\n")
             outf.write("geom = psi4.geometry(geometry)\n")
             outf.write("mydict = {}\n")
             outf.write("mydict[\"energies\"] = {}\n")
@@ -1287,52 +1364,127 @@ while (table[ib][0]-table[ia][0]) > toler:
         if len(monomer.strip()) == 0:
             print("Empty monomer name '%s'" % monomer)
             return
-        nconf = self.nconf
-        xyzs  = []
-        curdir = os.getcwd()
-        if nconf == 1:
-            xyzs.append(monomer)
-        else:
-            # Check whether we have single molecule files
-            confdir = os.path.join(self.root, "gromacs", monomer)
-            if os.path.isdir(confdir):
-                os.chdir(confdir)
-                for index in glob.glob("*"):
-                    xyz = f"{index}/{index}.xyz"
-                    if os.path.isdir(index) and os.path.exists(xyz):
-                        xyzs.append(os.path.abspath(xyz))
-                os.chdir(curdir)
-            else:
-                print("No conformations for %s in %s" % ( monomer, confdir ))
-            if nconf == 0:
-                nconf = len(xyzs)
-            else:
-                nconf = min(nconf, len(xyzs))
-        mydir   = monomer
-        os.makedirs(mydir, exist_ok=True)
-        os.chdir(mydir)
-        idir = 0
-        charge = 0
-        mult   = 1
-        amol   = act_mols.find_mol(monomer) 
-        if amol:
-            charge = amol.charge
-            mult   = amol.mult
-        else:
+        amol   = act_mols.find_mol(monomer)
+        if not amol:
             sys.exit(f"Cannot find {monomer} in alexandria.json")
-        for xyz in xyzs:
-            label1, xyz1 = get_xyz(xyz, True, elements.atomprops)
+        charge = amol.charge
+        mult   = amol.mult
+        curdir = os.getcwd()
+        os.makedirs(monomer, exist_ok=True)
+        os.chdir(monomer)
+        if self.nconf == 1:
+            # One calculation of the structure in xyz/monomers
+            label1, xyz1 = get_xyz(monomer, True, elements.atomprops)
             if label1 and len(label1) > 0:
-                idir, my_idir = next_idir(idir)
+                idir, my_idir = next_idir(0)
                 os.makedirs(my_idir, exist_ok=False)
                 os.chdir(my_idir)
-                myjob = self.write_monomer_input(my_idir, charge, mult, label1, xyz1)       
+                myjob = self.write_monomer_input(my_idir, charge, mult, label1, xyz1)
                 self.run_one_job(myjob)
                 os.chdir("..")
             else:
-                print(f"Problem reading {xyz}. Got label {label1}")
+                print(f"Problem reading the structure of {monomer}. Got label {label1}")
+        else:
+            self.run_monomer_series(monomer, charge, mult)
         # Back to where we started before this job
         os.chdir(curdir)
+
+    def conformation_files(self, monomer:str)->list:
+        '''The structure files of the conformations of a monomer in
+        gromacs/monomer/index/index.xyz, sorted by index, at most nconf
+        of them unless nconf is zero.'''
+        confdir = os.path.join(self.root, "gromacs", monomer)
+        if not os.path.isdir(confdir):
+            print("No conformations for %s in %s" % ( monomer, confdir ))
+            return []
+        xyzs = []
+        for index in sorted(os.listdir(confdir)):
+            xyz = os.path.join(confdir, index, f"{index}.xyz")
+            if os.path.isfile(xyz):
+                xyzs.append(xyz)
+        if self.nconf > 0:
+            xyzs = xyzs[:self.nconf]
+        return xyzs
+
+    def run_monomer_series(self, monomer:str, charge:int, mult:int):
+        '''Calculations for the conformations of a monomer, which are run one
+        after the other by one job, the series script. Conformation i (counted
+        from zero, in the order of gromacs/monomer) goes into directory i, as
+        0000, 0001 and so on. Calculations that have finished are skipped, so
+        that calling this again continues a series that was stopped.'''
+        xyzs      = self.conformation_files(monomer)
+        todo      = []
+        nfinished = 0
+        nother    = 0
+        for i in range(len(xyzs)):
+            name = ("%04d" % i)
+            label1, xyz1 = get_xyz(xyzs[i], True, elements.atomprops)
+            if not label1 or len(label1) == 0:
+                print(f"Problem reading {xyzs[i]}. Got label {label1}")
+                continue
+            if os.path.isdir(name):
+                # Do not touch a calculation of another structure, for
+                # instance one made by an earlier version of this script.
+                old = script_geometry(os.path.join(name, name + ".py"))
+                if old is not None and old != self.geometry_lines(charge, mult, label1, xyz1):
+                    print("Directory %s/%s holds another structure than %s, it is left alone" %
+                          ( monomer, name, xyzs[i] ))
+                    nother += 1
+                    continue
+                if conformation_finished(name, name, self.optimize):
+                    nfinished += 1
+                    continue
+            os.makedirs(name, exist_ok=True)
+            os.chdir(name)
+            self.write_monomer_input(name, charge, mult, label1, xyz1)
+            os.chdir("..")
+            todo.append(name)
+        msg = ("%s: %d conformations, %d finished before, %d to run" %
+               ( monomer, len(xyzs), nfinished, len(todo) ))
+        if nother > 0:
+            msg += ", %d directories with another structure" % nother
+        print(msg)
+        if len(todo) == 0:
+            return
+        jobname = "%s-%s-%s" % ( self.lot(), self.scandir, monomer )
+        series  = self.write_series_script(monomer + "-series.py", jobname, todo)
+        if self.in_queue(jobname):
+            print("Job %s is in the queue already, the series script is not submitted again" % jobname)
+        else:
+            self.run_one_job(series)
+
+    def write_series_script(self, series:str, jobname:str, names:list)->str:
+        '''Write the script that runs the calculations in the directories
+        names, one after the other, skipping those that have finished.'''
+        with open(series, "w") as outf:
+            outf.write("#!/usr/bin/env python3\n")
+            self.write_sbatch_header(outf, jobname)
+            outf.write('"""Runs the calculations below one after the other. Calculations that have\n')
+            outf.write('finished are skipped, so the script can be submitted again to continue a\n')
+            outf.write('series that was stopped, for instance by the time limit."""\n')
+            outf.write("import os, subprocess, sys\n\n")
+            outf.write(inspect.getsource(conformation_finished))
+            outf.write("\noptimize   = %s\n" % self.optimize)
+            outf.write("written_in = %r\n" % os.getcwd())
+            outf.write("names      = [\n")
+            for name in names:
+                outf.write("    %r,\n" % name)
+            outf.write("]\n")
+            outf.write(series_body)
+        os.chmod(series, 0o755)
+        return series
+
+    def in_queue(self, jobname:str)->bool:
+        '''Whether a job of the user with this name is waiting or running
+        in the Slurm queue.'''
+        if self.dryrun or not shutil.which("squeue"):
+            return False
+        user = os.environ.get("USER") or os.environ.get("LOGNAME")
+        if not user:
+            return False
+        result = subprocess.run([ "squeue", "-h", "-u", user, "-n", jobname, "-o", "%i" ],
+                                capture_output=True, text=True)
+        return result.returncode == 0 and len(result.stdout.strip()) > 0
     
     def get_user_pdbfiles(self, template:str)->list:
         if self.userfile_list:
@@ -1401,6 +1553,7 @@ while (table[ib][0]-table[ia][0]) > toler:
             scandir += "-esp"
         if not self.optimize and not self.esp:
             scandir += "-sp"
+        self.scandir = scandir
         lot = self.lot()
         mydir   = ("%s/%s" % ( lot, scandir ))
         os.makedirs(mydir, exist_ok=True)
@@ -1451,7 +1604,7 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-min_point_distance", "--min_point_distance", help="Global minimum separation in Angstrom used to thin surviving ESP shell points. Default "+str(DEFAULT_MIN_POINT_DISTANCE), type=float, default=DEFAULT_MIN_POINT_DISTANCE)
     parser.add_argument("-freq", "--frequency", help="Compute frequencies. This will also optimize the geometry, only for monomers", action="store_true")
     nconf = 1
-    parser.add_argument("-nconf", "--nconf", help="Number of conformations for each monomer in single point calculations, zero means all available conformation in gromacs/compound. default "+str(nconf), type=int, default=nconf)
+    parser.add_argument("-nconf", "--nconf", help="Number of conformations for each monomer, taken in order from gromacs/compound, zero means all available conformations. With one, the structure in xyz/monomers is used. With more than one, a single job per monomer, the script compound-series.py, runs the calculations one after the other. Calling this script again with the same flags continues a series that was stopped, for instance by the time limit (-hours is for the whole series): finished calculations are skipped, the series is not submitted again while its job is in the queue. Default "+str(nconf), type=int, default=nconf)
     ndist   = 1
     parser.add_argument("-ndist", "--ndist", help="Number of dimer distances to compute, see helptext. Default "+str(ndist), type=int, default=ndist)
     mindist = 2.5
