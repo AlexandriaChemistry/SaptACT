@@ -30,22 +30,22 @@ equilibrium structure.
 
 The conformations are made by the distance geometry code of [RDKit](https://www.rdkit.org)
 (EmbedMultipleConfs) in three steps.
-- Ten times as many conformations as asked for are embedded (flag -ntry). RDKit is told to use
-  the bond lengths and angles of the input structure instead of its own ideal values, which can
-  differ by several percent. The bond lengths and angles in the result still vary somewhat
-  around these values, and all rotations around bonds occur, not just the energy minima.
+- Ten times as many conformations as asked for are embedded (flag -ntry). RDKit is told to let
+  the bond lengths and angles vary around those of the input structure, as far as the limits below
+  allow, instead of around its own ideal values, which can differ by several percent. All rotations
+  around bonds occur, not just the energy minima. The embedded conformations of larger compounds
+  exceed these bounds a little; if fewer conformations than asked for are within the limits, more
+  are embedded with the bounds narrowed to 90%, 80% and so on, down to 50%, of the limits.
 - Conformations in which a bond length deviates more than 5% or an angle more than 10% from the input
   structure are discarded (flags -bondtol and -angletol). So are those in which an atom with three
   neighbours that is planar in the input structure, with an improper dihedral between -5 and 5 degrees,
   has an improper dihedral outside that range (flag -improper). Pyramidal atoms, like the nitrogen of
   an amine, are not checked.
-- From the rest the conformations that differ most from each other are selected: each next one
-  is the conformation with the largest root mean square deviation (RMSD) from the nearest one
-  selected before. This stops at the number asked for, or when the remaining ones are all within
-  0.1 Angstrom of a selected conformation (flag -rmsd). Rigid compounds like water or benzene
-  therefore get one conformation, and many compounds less than asked for. With a larger value, for instance
-  -rmsd 0.5, only clearly different conformations are written, and with -rmsd 0 nothing is pruned
-  and you get the number asked for.
+- From the rest the number asked for (flag -nconf) that differ most from each other is selected:
+  each next one is the conformation with the largest root mean square deviation (RMSD) from the
+  nearest one selected before. There is no lower limit to the RMSD, since how different the
+  conformations can be depends on the compound: those of a rigid compound like water or benzene
+  differ in the bond lengths and angles only, by a few hundredths of an Angstrom.
 
 For some compounds RDKit imposes a geometry that differs from the input structure, for instance a
 linear sulfur in a sulfine (C=S=O) or a planar amino group next to a double bond, such that none of
@@ -55,12 +55,14 @@ itself that the chirality is that of the input structure. If that does not give 
 within the limits either, the input structure is written as the only conformation. The compounds
 for which this happened are listed at the end.
 
-The RMSD is computed after superposition, for all atoms except the hydrogens on carbon. Equivalent
+The RMSD is computed after superposition, for all atoms except the hydrogens on carbon (all atoms
+if that leaves fewer than three, as in methane). Equivalent
 atoms may swap places, for instance the oxygens of a nitro group, such that the same conformation
 with another numbering is not counted twice. Mirror images have the same energy, hence only one
 of each pair is kept unless you use the flag -mirror.
 
-For each compound the script prints how many conformations were written and how far apart they are.
+For each compound the script prints how many conformations were written, the smallest RMSD between
+them and the largest deviations of a bond, an angle and an improper dihedral.
 Compounds without any conformation are listed at the end, with the reason on their own line: the
 name is not in *alexandria.json* or RDKit cannot interpret the structure. Compounds that have a file
 with conformations from an earlier run are skipped, use -force to replace these. The result is the same every time unless you change the
