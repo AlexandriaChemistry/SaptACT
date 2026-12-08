@@ -7,16 +7,19 @@ the directory COMPOUNDS of ACT-utilities. For each compound
 
 - many conformations are embedded. The distance bounds that RDKit
   derives from the topology are changed such that the bond lengths and
-  the distances between the outer atoms of the angles are those of the
-  structure in ACT-utilities, which is taken to be the equilibrium
+  the distances between the outer atoms of the angles can vary as much
+  as the limits for the bonds and the angles allow, around the values in
+  the structure in ACT-utilities, which is taken to be the equilibrium
   structure,
 - the conformations in which a bond or an angle deviates too much from
   the equilibrium structure are discarded, as are those in which an atom
   that is planar in the equilibrium structure, with three neighbours,
   is not planar,
-- of the remaining ones those that differ most from each other are
-  selected, based on the root mean square deviation (RMSD) after
-  superposition.
+- of the remaining ones the requested number that differ most from
+  each other is selected, based on the root mean square deviation (RMSD)
+  after superposition. How different they are depends on the compound:
+  the conformations of a rigid compound like water differ in the bond
+  lengths and angles only.
 
 If none of the conformations meets these conditions, which happens when
 RDKit imposes a geometry that differs from the equilibrium structure,
@@ -40,10 +43,16 @@ try:
 except ImportError as err:
     sys.exit("This script needs RDKit and numpy (%s)" % str(err))
 
-# Half the width in Angstrom of the distance bounds for bonded atoms and
-# for the outer atoms of an angle, the values RDKit uses itself
-BOND_WIDTH  = 0.01
-ANGLE_WIDTH = 0.04
+# Margin in Angstrom around the distances of the equilibrium structure
+# for the pairs of atoms that are not in a bond or an angle
+MARGIN = 0.01
+# The embedded conformations of larger compounds exceed the distance
+# bounds by a percent or so, which puts many of them outside the limits.
+# If too few are within, the bounds are narrowed to these fractions of
+# the limits, one after the other.
+NARROWING = [ 1.0, 0.9, 0.8, 0.7, 0.6, 0.5 ]
+# RMSD (Angstrom) below which two structures are the same
+SAME = 1e-6
 # How many symmetry operations of a compound are used for the RMSD
 MAX_PERMUTATIONS = 1000
 # How the conformations were made
@@ -128,14 +137,22 @@ def impropers(x, quads):
     # Undefined if three of the atoms are on a line, then not counted
     return np.nan_to_num(phi)
 
-def reference_bounds(mol, bonds, angles):
-    '''The distance bounds of RDKit for mol, in which the bond lengths
-    and the distances between the outer atoms of the angles are replaced
-    by those in the structure of mol. The bounds for all other pairs of
-    atoms are widened where needed to make that structure fit. Without
-    this the conformations get the bond lengths and angles that RDKit
-    deems ideal, which may differ by several percent. Returns None if the
-    bounds make no sense.'''
+def third_side(a, b, angle):
+    '''The distance between the outer atoms of an angle (degrees) with
+    sides a and b.'''
+    return np.sqrt(np.maximum(a*a + b*b - 2*a*b*np.cos(np.radians(angle)), 0))
+
+def reference_bounds(mol, bonds, angles, bondtol:float, angletol:float):
+    '''The distance bounds of RDKit for mol, in which those of the bonds
+    and of the outer atoms of the angles are replaced by the range that
+    the structure of mol allows when its bond lengths change by at most
+    the fraction bondtol and its angles by at most angletol: the angles
+    stay within the limits for any bond lengths within theirs. The bounds
+    for all other pairs of atoms are widened where needed to make that
+    structure fit. Without this the conformations get the bond lengths
+    and angles that RDKit deems ideal, which may differ by several percent,
+    or vary much less than the limits allow. Returns None if the bounds
+    make no sense.'''
     natom = mol.GetNumAtoms()
     bm    = rdDistGeom.GetMoleculeBoundsMatrix(mol, useMacrocycle14config=True)
     x     = mol.GetConformer().GetPositions()
@@ -143,13 +160,28 @@ def reference_bounds(mol, bonds, angles):
     # RDKit has the upper bounds above and the lower bounds below the
     # diagonal. First make all distances of the structure fit, then set
     # those for the angles and the bonds.
-    upper = np.maximum(np.triu(bm, 1), np.triu(dist + BOND_WIDTH, 1))
-    lower = np.minimum(np.tril(bm, -1), np.tril(dist - BOND_WIDTH, -1))
-    for pairs, width in [ ( angles[:, [0, 2]], ANGLE_WIDTH ), ( bonds, BOND_WIDTH ) ]:
-        for i, j in pairs:
+    upper = np.maximum(np.triu(bm, 1), np.triu(dist + MARGIN, 1))
+    lower = np.minimum(np.tril(bm, -1), np.tril(dist - MARGIN, -1))
+    ranges = []
+    if len(angles) > 0:
+        a     = dist[angles[:, 0], angles[:, 1]]
+        b     = dist[angles[:, 2], angles[:, 1]]
+        theta = np.degrees(np.arccos(np.clip(np.sum((x[angles[:, 0]] - x[angles[:, 1]])*
+                                                    (x[angles[:, 2]] - x[angles[:, 1]]), axis=1)/(a*b), -1, 1)))
+        # Such that every distance within these bounds and bonds within
+        # theirs give an angle within the limits
+        shortest = third_side(a*(1 + bondtol), b*(1 + bondtol), theta*(1 - angletol))
+        longest  = third_side(a*(1 - bondtol), b*(1 - bondtol), np.minimum(theta*(1 + angletol), 180))
+        longest  = np.maximum(longest, shortest)
+        ranges.append(( angles[:, [0, 2]], shortest, longest ))
+    if len(bonds) > 0:
+        r = dist[bonds[:, 0], bonds[:, 1]]
+        ranges.append(( bonds, r*(1 - bondtol), r*(1 + bondtol) ))
+    for pairs, shortest, longest in ranges:
+        for ( i, j ), lo_dist, hi_dist in zip(pairs, shortest, longest):
             lo, hi = min(i, j), max(i, j)
-            upper[lo, hi] = dist[lo, hi] + width
-            lower[hi, lo] = dist[lo, hi] - width
+            upper[lo, hi] = hi_dist
+            lower[hi, lo] = lo_dist
     bm = upper + np.maximum(lower, 0)
     if natom > 1 and not DistanceGeometry.DoTriangleSmoothing(bm):
         return None
@@ -179,12 +211,15 @@ def rmsd_atoms(mol)->list:
     '''The atoms that the RMSD is computed for: all but the hydrogens
     on carbon. The positions of those follow from the other atoms, but
     for the rotation of methyl groups, which gives the same conformation
-    after 120 degrees.'''
+    after 120 degrees. If that leaves less than three atoms, as for
+    methane or ethane, all atoms are used.'''
     atoms = []
     for atom in mol.GetAtoms():
         if (atom.GetAtomicNum() != 1 or atom.GetDegree() == 0 or
             any(n.GetAtomicNum() != 6 for n in atom.GetNeighbors())):
             atoms.append(atom.GetIdx())
+    if len(atoms) < 3:
+        atoms = list(range(mol.GetNumAtoms()))
     return atoms
 
 def symmetry_permutations(mol, atoms:list, maxperm:int=MAX_PERMUTATIONS):
@@ -236,13 +271,14 @@ def rmsd_to_all(x, k:int, perms, mirror:bool):
         best = np.minimum(best, square[k] + square - 2*sv.sum(axis=1))
     return np.sqrt(np.maximum(best, 0)/natom)
 
-def select_conformations(x, perms, nconf:int, rmsd_min:float, mirror:bool)->tuple:
-    '''Pick at most nconf structures from x (n x natom x 3) that differ
-    as much as possible from each other: every next one is the structure
-    with the largest RMSD to the nearest one picked before. This stops
-    when that RMSD drops below rmsd_min, in other words, what is closer
-    than rmsd_min to a selected structure is pruned. Returns the indices
-    and, for each, that RMSD (infinite for the first).'''
+def select_conformations(x, perms, nconf:int, mirror:bool)->tuple:
+    '''Pick nconf structures from x (n x natom x 3), or all if there are
+    fewer, that differ as much as possible from each other: every next one
+    is the structure with the largest RMSD to the nearest one picked
+    before. Structures that are the same as one picked before, within
+    numerical precision, are not picked, which matters only for a single
+    atom. Returns the indices and, for each, that RMSD (infinite for the
+    first).'''
     if x.shape[0] == 0 or nconf <= 0:
         return [], []
     x = x - x.mean(axis=1, keepdims=True)
@@ -254,7 +290,7 @@ def select_conformations(x, perms, nconf:int, rmsd_min:float, mirror:bool)->tupl
     nearest[first] = -1
     while len(chosen) < nconf:
         k = int(np.argmax(nearest))
-        if nearest[k] < 0 or nearest[k] < rmsd_min:
+        if nearest[k] <= SAME:
             break
         chosen.append(k)
         separation.append(float(nearest[k]))
@@ -289,9 +325,10 @@ def stereo(mol, x)->str:
     Chem.AssignStereochemistryFrom3D(work)
     return Chem.MolToSmiles(work)
 
-def generate_conformations(mol, nconf:int, ntry:int, rmsd_min:float, bondtol:float, angletol:float,
+def generate_conformations(mol, nconf:int, ntry:int, bondtol:float, angletol:float,
                            improper:float=5.0, seed:int=1, ncores:int=0, mirror:bool=False)->tuple:
-    '''Generate at most nconf different conformations of mol, in which
+    '''Generate nconf conformations of mol that differ as much as
+    possible, fewer if not as many pass the checks, in which
     no bond length deviates by more than the fraction bondtol and no
     angle by more than angletol from the structure in mol, and in which
     the atoms with three neighbours that are planar in that structure
@@ -310,8 +347,7 @@ def generate_conformations(mol, nconf:int, ntry:int, rmsd_min:float, bondtol:flo
     bond0, angle0  = measure(x0, bonds, angles)
     if np.any(bond0 <= 0) or np.any(angle0 <= 0):
         raise ValueError("atoms on top of each other in the input structure")
-    bounds = reference_bounds(mol, bonds, angles)
-    if bounds is None:
+    if reference_bounds(mol, bonds, angles, bondtol, angletol) is None:
         raise ValueError("inconsistent distances in the input structure")
     quads  = planar_centres(mol, x0, improper)
 
@@ -323,28 +359,41 @@ def generate_conformations(mol, nconf:int, ntry:int, rmsd_min:float, bondtol:flo
         valid  = np.logical_and.reduce([ dr <= bondtol, da <= angletol, di <= improper ])
         return valid, dr, da, di
 
-    x = embed(mol, ntry, seed, ncores, bounds)
-    stats["embedded"] = x.shape[0]
-    valid, dr, da, di = check(x)
-    if not valid.any():
+    reference = stereo(mol, x0)
+
+    def attempt(plain:bool):
+        # Embed with ever narrower bounds until there are nconf
+        # conformations within the limits, and keep all of those
+        pool, embedded = [], 0
+        for step, fraction in enumerate(NARROWING):
+            bounds = reference_bounds(mol, bonds, angles, fraction*bondtol, fraction*angletol)
+            if bounds is None:
+                continue
+            x = embed(mol, ntry, seed + step if seed >= 0 else seed, ncores, bounds, plain)
+            embedded += x.shape[0]
+            valid, dr, da, di = check(x)
+            if plain:
+                # The chirality is not checked by RDKit then
+                for k in np.where(valid)[0]:
+                    valid[k] = stereo(mol, x[k]) == reference
+            pool.append(( x[valid], dr[valid], da[valid], di[valid] ))
+            if sum(len(p[0]) for p in pool) >= nconf:
+                break
+        return embedded, [ np.concatenate(p) for p in zip(*pool) ]
+
+    stats["embedded"], ( x, dr, da, di ) = attempt(False)
+    if x.shape[0] == 0:
         # RDKit imposes its own geometry, try without
         stats["method"] = FALLBACK
-        x = embed(mol, ntry, seed, ncores, bounds, plain=True)
-        stats["embedded"] = x.shape[0]
-        valid, dr, da, di = check(x)
-        reference = stereo(mol, x0)
-        for k in np.where(valid)[0]:
-            valid[k] = stereo(mol, x[k]) == reference
-    if not valid.any():
+        stats["embedded"], ( x, dr, da, di ) = attempt(True)
+    if x.shape[0] == 0:
         stats["method"] = INPUT
         x     = x0.reshape(1, natom, 3)
-        valid = np.ones(1, dtype=bool)
         dr, da, di = np.zeros(1), np.zeros(1), np.zeros(1)
-    x, dr, da, di = x[valid], dr[valid], da[valid], di[valid]
-    stats["valid"] = int(valid.sum()) if stats["method"] != INPUT else 0
+    stats["valid"] = x.shape[0] if stats["method"] != INPUT else 0
     atoms  = rmsd_atoms(mol)
     perms  = symmetry_permutations(mol, atoms)
-    chosen, separation = select_conformations(x[:, atoms, :], perms, nconf, rmsd_min, not mirror)
+    chosen, separation = select_conformations(x[:, atoms, :], perms, nconf, not mirror)
     if len(chosen) > 1:
         stats["rmsd"] = min(separation[1:])
     stats["bond"]     = float(dr[chosen].max())
@@ -410,10 +459,8 @@ def parse_args(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-monomers", "--monomers", help="Selection file with the names of the compounds, one per line. The names have to be present in alexandria.json of ACT-utilities.", type=str, required=True)
     nconf = 100
-    parser.add_argument("-nconf", "--nconf", help="Number of conformations to write for each compound. There will be less for compounds that do not have that many different ones. Default "+str(nconf), type=int, default=nconf)
+    parser.add_argument("-nconf", "--nconf", help="Number of conformations to write for each compound, those that differ most (RMSD after superposition, for all atoms but the hydrogens on carbon, taking the symmetry of the compound into account) of the ones embedded. Default "+str(nconf), type=int, default=nconf)
     parser.add_argument("-ntry", "--ntry", help="Number of conformations to embed for each compound, from which the most different ones are selected. Default ten times -nconf", type=int, default=None)
-    rmsd = 0.1
-    parser.add_argument("-rmsd", "--rmsd", help="Conformations that are closer than this RMSD (Angstrom) to a selected conformation are pruned. Computed after superposition for all atoms but the hydrogens on carbon, taking the symmetry of the compound into account. Default "+str(rmsd), type=float, default=rmsd)
     bondtol = 5
     parser.add_argument("-bondtol", "--bondtol", help="Largest deviation (percent) of a bond length from the value in the input structure. Default "+str(bondtol), type=float, default=bondtol)
     angletol = 10
@@ -439,8 +486,8 @@ def parse_args(argv=None):
         args.ntry = 10*args.nconf
     if args.ntry < args.nconf:
         parser.error("-ntry should not be less than -nconf")
-    if args.rmsd < 0 or args.bondtol <= 0 or args.angletol <= 0 or args.improper <= 0:
-        parser.error("-rmsd cannot be negative and -bondtol, -angletol and -improper have to be positive")
+    if args.bondtol <= 0 or args.angletol <= 0 or args.improper <= 0:
+        parser.error("-bondtol, -angletol and -improper have to be positive")
     return args
 
 def main(argv=None)->int:
@@ -470,7 +517,7 @@ def main(argv=None)->int:
             continue
         try:
             mol = read_structure(os.path.join(compounds, amol.filename))
-            x, stats = generate_conformations(mol, args.nconf, args.ntry, args.rmsd,
+            x, stats = generate_conformations(mol, args.nconf, args.ntry,
                                               args.bondtol/100, args.angletol/100, args.improper,
                                               args.seed, args.ncores, args.mirror)
         except ValueError as err:
@@ -490,7 +537,7 @@ def main(argv=None)->int:
             fallback.append(name)
         apart = ""
         if stats["rmsd"] is not None:
-            apart = ", at least %.2f Angstrom apart" % stats["rmsd"]
+            apart = ", at least %.3f Angstrom apart" % stats["rmsd"]
         print("%s: %s%s%s. %d of %d embedded ones were within the limits; largest deviations in what was written: bond %.1f%%, angle %.1f%%, improper %.1f degrees." %
               ( name, count(x.shape[0], "conformation"), how, apart, stats["valid"], stats["embedded"],
                 100*stats["bond"], 100*stats["angle"], stats["improper"] ))

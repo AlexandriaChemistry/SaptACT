@@ -31,8 +31,8 @@ def from_smiles(smiles:str):
     assert AllChem.EmbedMolecule(mol, randomSeed=1) == 0
     return mol
 
-def generate(mol, nconf=20, ntry=200, rmsd=0.1, bondtol=0.05, angletol=0.10, improper=5.0, mirror=False):
-    return gc.generate_conformations(mol, nconf, ntry, rmsd, bondtol, angletol, improper,
+def generate(mol, nconf=20, ntry=200, bondtol=0.05, angletol=0.10, improper=5.0, mirror=False):
+    return gc.generate_conformations(mol, nconf, ntry, bondtol, angletol, improper,
                                      seed=1, ncores=1, mirror=mirror)
 
 def rdkit_rmsd(mol, atoms:list, x1, x2)->float:
@@ -71,21 +71,34 @@ def test_internal_coordinates():
     assert bonds.shape == ( 0, 2 ) and angles.shape == ( 0, 3 )
 
 def test_reference_bounds():
-    # The bounds for the bonds and angles are those of the structure
+    # The bonds can vary as much as the limit allows
     mol = structure("ethanol-trans")
     bonds, angles = gc.internal_coordinates(mol)
     x  = mol.GetConformer().GetPositions()
-    bm = gc.reference_bounds(mol, bonds, angles)
-    for pairs, width in [ ( bonds, gc.BOND_WIDTH ), ( angles[:, [ 0, 2 ]], gc.ANGLE_WIDTH ) ]:
-        for i, j in pairs:
-            lo, hi = min(i, j), max(i, j)
-            dist   = np.linalg.norm(x[i] - x[j])
-            assert bm[lo, hi] <= dist + width + 1e-6 and bm[hi, lo] >= dist - width - 1e-6
-            assert bm[hi, lo] <= dist <= bm[lo, hi]
-    # and the structure is within the bounds for all other pairs
+    bm = gc.reference_bounds(mol, bonds, angles, 0.05, 0.10)
+    for i, j in bonds:
+        lo, hi = min(i, j), max(i, j)
+        dist   = np.linalg.norm(x[i] - x[j])
+        assert bm[hi, lo] == pytest.approx(0.95*dist) and bm[lo, hi] == pytest.approx(1.05*dist)
+    # The structure is within the bounds for all pairs
     for i in range(mol.GetNumAtoms()):
         for j in range(i + 1, mol.GetNumAtoms()):
             assert bm[j, i] <= np.linalg.norm(x[i] - x[j]) <= bm[i, j]
+    # Water: any bond lengths and distance between the hydrogens within
+    # the bounds give an angle within the limit, and the shortest and the
+    # longest bonds reach it
+    mol = structure("water")
+    bonds, angles = gc.internal_coordinates(mol)
+    bm  = gc.reference_bounds(mol, bonds, angles, 0.05, 0.10)
+    r0, a0 = gc.measure(mol.GetConformer().GetPositions(), bonds, angles)
+    def angle(r, d):
+        return np.degrees(np.arccos((2*r*r - d*d)/(2*r*r)))
+    rmin, rmax, dmin, dmax = bm[1, 0], bm[0, 1], bm[2, 1], bm[1, 2]
+    assert rmin == pytest.approx(0.95*r0[0]) and dmin < dmax
+    assert angle(rmax, dmin) == pytest.approx(0.9*a0[0]) and angle(rmin, dmax) == pytest.approx(1.1*a0[0])
+    for r in np.linspace(rmin, rmax, 5):
+        for d in np.linspace(dmin, dmax, 5):
+            assert abs(angle(r, d)/a0[0] - 1) <= 0.10 + 1e-9
 
 @pytest.mark.parametrize("name", [ "ethanol-trans", "1-butanol", "alanine" ])
 def test_bonds_and_angles_within_limits(name):
@@ -98,9 +111,9 @@ def test_bonds_and_angles_within_limits(name):
     assert np.abs(r/r0 - 1).max() <= 0.05 and np.abs(a/a0 - 1).max() <= 0.10
     assert stats["bond"] == pytest.approx(np.abs(r/r0 - 1).max())
     assert stats["angle"] == pytest.approx(np.abs(a/a0 - 1).max())
-    # With the distance bounds of the structure nearly all embedded
-    # conformations are within the limits
-    assert stats["embedded"] == 200 and stats["valid"] >= 180
+    # and they use the room the limits give
+    assert stats["bond"] > 0.045 and stats["angle"] > 0.08
+    assert stats["valid"] >= 20 and stats["embedded"] % 200 == 0
 
 def test_impropers():
     # Benzene is planar: all six carbons, with three neighbours each
@@ -135,7 +148,7 @@ def test_planar_atoms_stay_planar():
     assert stats["improper"] == pytest.approx(np.abs(gc.impropers(x, quads)).max())
     # ETKDG keeps them planar, plain distance geometry does not
     bonds, angles = gc.internal_coordinates(mol)
-    y = gc.embed(mol, 50, 1, 1, gc.reference_bounds(mol, bonds, angles), plain=True)
+    y = gc.embed(mol, 50, 1, 1, gc.reference_bounds(mol, bonds, angles, 0.05, 0.10), plain=True)
     assert np.sum(np.abs(gc.impropers(y, quads)).max(axis=1) > 5.0) > 10
 
 def test_fallback_for_a_sulfine():
@@ -143,7 +156,7 @@ def test_fallback_for_a_sulfine():
     # angle of about 117 degrees. Plain distance geometry follows that.
     mol = structure("thionylimide")
     assert mol.GetNumAtoms() == 4
-    x, stats = generate(mol, rmsd=0.0)
+    x, stats = generate(mol)
     assert stats["method"] == gc.FALLBACK and x.shape[0] == 20
     bonds, angles = gc.internal_coordinates(mol)
     r0, a0 = gc.measure(mol.GetConformer().GetPositions(), bonds, angles)
@@ -151,7 +164,7 @@ def test_fallback_for_a_sulfine():
     r, a = gc.measure(x, bonds, angles)
     assert np.abs(r/r0 - 1).max() <= 0.05 and np.abs(a/a0 - 1).max() <= 0.10
     # but ETKDG does not
-    x = gc.embed(mol, 50, 1, 1, gc.reference_bounds(mol, bonds, angles))
+    x = gc.embed(mol, 50, 1, 1, gc.reference_bounds(mol, bonds, angles, 0.05, 0.10))
     dr, da = gc.deviations(x, bonds, angles, r0, a0)
     assert x.shape[0] > 0 and np.all(da > 0.10)
 
@@ -160,8 +173,8 @@ def test_fallback_keeps_chirality():
     # chirality, without that the chirality is checked here
     mol = structure("4-oxa-2-thiabicyclo-1.1.0-butane")
     bonds, angles = gc.internal_coordinates(mol)
-    assert gc.embed(mol, 20, 1, 1, gc.reference_bounds(mol, bonds, angles)).shape[0] == 0
-    x, stats = generate(mol, rmsd=0.0, mirror=True)
+    assert gc.embed(mol, 20, 1, 1, gc.reference_bounds(mol, bonds, angles, 0.05, 0.10)).shape[0] == 0
+    x, stats = generate(mol, mirror=True)
     assert stats["method"] == gc.FALLBACK and x.shape[0] == 20
     want = Chem.FindMolChiralCenters(mol, useLegacyImplementation=False)
     assert len(want) == 2
@@ -193,6 +206,19 @@ def test_tighter_limits():
     r, a   = gc.measure(x, bonds, angles)
     assert np.abs(r/r0 - 1).max() <= 0.02 and np.abs(a/a0 - 1).max() <= 0.06
 
+def test_narrower_bounds_when_too_few():
+    # Few conformations of butanol have all bonds and angles within the
+    # limits with bounds at the limits, more are embedded with narrower ones
+    mol = structure("1-butanol")
+    bonds, angles = gc.internal_coordinates(mol)
+    r0, a0 = gc.measure(mol.GetConformer().GetPositions(), bonds, angles)
+    x      = gc.embed(mol, 100, 1, 1, gc.reference_bounds(mol, bonds, angles, 0.05, 0.10))
+    dr, da = gc.deviations(x, bonds, angles, r0, a0)
+    assert np.sum(np.logical_and(dr <= 0.05, da <= 0.10)) < 50
+    x, stats = generate(mol, nconf=50, ntry=100)
+    assert x.shape[0] == 50 and stats["embedded"] > 100 and stats["valid"] >= 50
+    assert stats["bond"] <= 0.05 and stats["angle"] <= 0.10
+
 def test_rdkit_bounds_miss_the_limits():
     # Why the distance bounds are taken from the structure: with those
     # of RDKit fewer conformations are within the limits
@@ -200,11 +226,11 @@ def test_rdkit_bounds_miss_the_limits():
     bonds, angles = gc.internal_coordinates(mol)
     r0, a0 = gc.measure(mol.GetConformer().GetPositions(), bonds, angles)
     count  = []
-    for bounds in [ None, gc.reference_bounds(mol, bonds, angles) ]:
+    for bounds in [ None, gc.reference_bounds(mol, bonds, angles, 0.05, 0.10) ]:
         x      = gc.embed(mol, 200, 1, 1, bounds)
         dr, da = gc.deviations(x, bonds, angles, r0, a0)
         count.append(int(np.logical_and(dr <= 0.05, da <= 0.10).sum()))
-    assert count[1] >= 180 and count[0] < count[1]
+    assert count[1] >= 20 and count[0] < count[1]
 
 def test_symmetry_permutations():
     def nperm(mol):
@@ -282,7 +308,7 @@ def test_selection_is_most_different():
     xc  = centered(x)
     rms = np.array([ gc.rmsd_to_all(xc, k, one, False) for k in range(len(pos)) ])
     assert rms == pytest.approx(rms.T, abs=1e-9) and rms[0, 5] == pytest.approx(rms.max())
-    chosen, separation = gc.select_conformations(x, one, 10, 0.0, False)
+    chosen, separation = gc.select_conformations(x, one, 10, False)
     assert chosen[:2] == [ 5, 0 ] and sorted(chosen) == [ 0, 1, 2, 3, 4, 5 ]
     # Every next one is the structure farthest from those selected before
     for n in range(1, len(chosen)):
@@ -290,25 +316,27 @@ def test_selection_is_most_different():
         assert nearest[chosen[n]] == pytest.approx(nearest.max())
         assert separation[n] == pytest.approx(nearest.max())
     assert separation[0] == np.inf and separation[1:] == sorted(separation[1:], reverse=True)
-    assert gc.select_conformations(x, one, 2, 0.0, False)[0] == [ 5, 0 ]
-    # Pruning: nothing closer than the limit to what was selected
-    limit = 0.5*( separation[2] + separation[3] )
-    assert gc.select_conformations(x, one, 10, limit, False)[0] == chosen[:3]
-    assert gc.select_conformations(x, one, 10, 100.0, False)[0] == [ 5 ]
-    assert gc.select_conformations(x[:0], one, 10, 0.0, False) == ( [], [] )
+    assert gc.select_conformations(x, one, 2, False)[0] == [ 5, 0 ]
+    assert gc.select_conformations(x[:0], one, 10, False) == ( [], [] )
+    # The same structure is not picked twice
+    same = np.concatenate([ x[:2], x[:2] ])
+    assert sorted(gc.select_conformations(same, one, 10, False)[0]) in [ [ 0, 1 ], [ 0, 3 ], [ 1, 2 ], [ 2, 3 ] ]
 
 def test_conformations_differ():
     mol   = structure("1-butanol")
     atoms = gc.rmsd_atoms(mol)
-    x, stats = generate(mol, nconf=50, ntry=500, rmsd=0.5, mirror=True)
-    assert 10 <= x.shape[0] < 50 and stats["rmsd"] >= 0.5
+    x, stats = generate(mol, nconf=20, ntry=500, mirror=True)
+    assert x.shape[0] == 20 and stats["rmsd"] > 0.1
     for i in range(x.shape[0]):
         for j in range(i):
-            assert rdkit_rmsd(mol, atoms, x[i], x[j]) >= 0.5 - 1e-5
-    # Mirror images have the same energy and are left out by default,
-    # the anti conformation of the chain is its own mirror image
-    y, ystats = generate(mol, nconf=50, ntry=500, rmsd=0.5)
-    assert x.shape[0]/2 <= y.shape[0] < x.shape[0] and ystats["rmsd"] >= 0.5
+            assert rdkit_rmsd(mol, atoms, x[i], x[j]) >= stats["rmsd"] - 1e-5
+    # Mirror images have the same energy and count as the same by default
+    y, ystats = generate(mol, nconf=20, ntry=500)
+    perms = gc.symmetry_permutations(mol, atoms)
+    yc    = centered(y[:, atoms, :])
+    for k in range(y.shape[0]):
+        rms = gc.rmsd_to_all(yc, k, perms, True)
+        assert np.delete(rms, k).min() >= ystats["rmsd"] - 1e-5
 
 def test_ethanol_hydroxyl_rotation():
     # The conformations of ethanol differ in the position of the hydroxyl
@@ -316,33 +344,35 @@ def test_ethanol_hydroxyl_rotation():
     # that differ most have it on either side of the C-O bond.
     mol = structure("ethanol-trans")
     assert [ mol.GetAtomWithIdx(i).GetSymbol() for i in [ 0, 4, 7, 8 ] ] == [ "C", "C", "O", "H" ]
-    x, stats = generate(mol, nconf=20, ntry=500, rmsd=0.5)
+    x, stats = generate(mol, nconf=2, ntry=500)
     assert x.shape[0] == 2
     ccoh = sorted(abs(float(np.degrees(dihedral(xi[0], xi[4], xi[7], xi[8])))) for xi in x)
     assert ccoh[0] < 45 and ccoh[1] > 135
-    # There are more with a lower limit, also in between
-    x, stats = generate(mol, nconf=20, ntry=500, rmsd=0.2)
-    assert x.shape[0] > 3
 
 def dihedral(a, b, c, d)->float:
     b1, b2, b3 = b - a, c - b, d - c
     n1, n2     = np.cross(b1, b2), np.cross(b2, b3)
     return np.arctan2(np.dot(np.cross(n1, n2), b2/np.linalg.norm(b2)), np.dot(n1, n2))
 
-def test_rigid_compounds_have_one_conformation():
-    for mol in [ structure("water"), from_smiles("c1ccccc1"), from_smiles("[Na+]"), from_smiles("[H][H]") ]:
-        x, stats = generate(mol, nconf=10, ntry=50)
-        assert x.shape[0] == 1 and stats["rmsd"] is None
-    # unless nothing is pruned
-    x, stats = generate(structure("water"), nconf=10, ntry=50, rmsd=0.0)
-    assert x.shape[0] == 10
+def test_rigid_compounds():
+    # As many conformations as asked for, which differ in the bonds and
+    # angles only, up to the limits
+    for mol in [ structure("water"), from_smiles("c1ccccc1"), from_smiles("C"), from_smiles("[H][H]") ]:
+        x, stats = generate(mol, nconf=10, ntry=100)
+        assert x.shape[0] == 10 and 0 < stats["rmsd"] < 0.1
+        assert stats["bond"] > 0.04
+    # Methane: all atoms count, since there is one without the hydrogens
+    assert gc.rmsd_atoms(from_smiles("C")) == list(range(5))
+    # A single atom has one
+    x, stats = generate(from_smiles("[Na+]"), nconf=10, ntry=50)
+    assert x.shape[0] == 1 and stats["rmsd"] is None
 
 def test_reproducible():
     mol = structure("1-butanol")
     x1, s1 = generate(mol, nconf=5, ntry=50)
     x2, s2 = generate(mol, nconf=5, ntry=50)
     assert np.array_equal(x1, x2) and s1 == s2
-    x3, s3 = gc.generate_conformations(mol, 5, 50, 0.1, 0.05, 0.10, seed=2, ncores=1)
+    x3, s3 = gc.generate_conformations(mol, 5, 50, 0.05, 0.10, seed=2, ncores=1)
     assert s1["method"] == s3["method"] == gc.DEFAULT
     assert not np.array_equal(x1, x3)
 
@@ -417,8 +447,7 @@ def test_command_line(tmp_path):
     cwd = str(tmp_path)
     with open(os.path.join(cwd, "sel.dat"), "w") as outf:
         outf.write("water\nno-such-compound\n")
-    # Without pruning there are as many conformations of water as asked for
-    args = [ "-monomers", "sel.dat", "-compounds", compounds, "-nconf", "4", "-ntry", "20", "-rmsd", "0" ]
+    args = [ "-monomers", "sel.dat", "-compounds", compounds, "-nconf", "4", "-ntry", "20" ]
     run  = run_script(args, cwd)
     assert not "Traceback" in run.stderr
     # One compound of the two has no conformations
@@ -435,10 +464,10 @@ def test_command_line(tmp_path):
     run = run_script(args, cwd)
     assert "water: has 4 conformations in %s already, skipped" % os.path.join("conf", "monomer", "water.sdf") in run.stdout
     assert open(filename).read() == first
-    # unless told otherwise: water has a single conformation with pruning
-    run = run_script([ "-monomers", "sel.dat", "-compounds", compounds, "-nconf", "4", "-ntry", "20", "-force" ], cwd)
-    assert "water: 1 conformation." in run.stdout
-    assert gc.count_conformations(filename) == 1 and os.listdir(mdir) == [ "water.sdf" ]
+    # unless told otherwise
+    run = run_script([ "-monomers", "sel.dat", "-compounds", compounds, "-nconf", "3", "-ntry", "20", "-force" ], cwd)
+    assert "water: 3 conformations" in run.stdout
+    assert gc.count_conformations(filename) == 3 and os.listdir(mdir) == [ "water.sdf" ]
     # Another output directory
     with open(os.path.join(cwd, "one.dat"), "w") as outf:
         outf.write("water|Train\n")
