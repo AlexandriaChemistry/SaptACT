@@ -876,6 +876,79 @@ def test_remove_files_checks_the_file_on_disk(tree, db, monkeypatch):
     assert len(os.listdir(os.path.join(tree, sapt, "0201"))) == 2
     assert len(os.listdir(os.path.join(tree, sapt, "0203"))) == 2
 
+mp2_opt = os.path.join("MP2-aug-cc-pvtz", "monomer-opt", "water", "0000")
+mp2_sp  = os.path.join("MP2-aug-cc-pvtz", "monomer-sp", "water", "0401")
+
+@pytest.mark.parametrize("dictionaries", [ False, True ])
+def test_remove_files_per_system(tree, db, monkeypatch, dictionaries):
+    # The two MP2 calculations are two systems, monomer-opt and monomer-sp
+    if not dictionaries:
+        # No files wait for a dictionary to be trained
+        monkeypatch.setattr(rdb, "dict_kinds", [])
+    original = rdb.remove_stored_files
+    calls    = []
+    def record(con, zs, method, basis, stored):
+        other = sqlite3.connect(db)
+        ncommitted = other.execute("SELECT count(*) FROM calc").fetchone()[0]
+        other.close()
+        calls.append(( [ item[2] for item in stored ], ncommitted,
+                       os.path.exists(os.path.join(tree, mp2_sp, "0401.py")) ))
+        return original(con, zs, method, basis, stored)
+    monkeypatch.setattr(rdb, "remove_stored_files", record)
+    con     = rdb.open_db(db, readonly=False)
+    summary = rdb.add_calcs(con, tree, "MP2", "aug-cc-pvtz", monoq=monoq, remove_files=True)
+    con.close()
+    assert summary["added"] == 2 and summary["removed"] == 4 and summary["kept"] == 0
+    if dictionaries:
+        # Both systems wait for the dictionaries, made at the end
+        assert calls == [ ( [ "0000" ], 2, True ), ( [ "0401" ], 2, True ) ]
+    else:
+        # The first system is committed and deleted before the second
+        assert calls == [ ( [ "0000" ], 1, True ), ( [ "0401" ], 2, True ) ]
+    assert sorted(os.listdir(os.path.join(tree, mp2_opt))) == [ ]
+    assert sorted(os.listdir(os.path.join(tree, mp2_sp))) == [ ]
+
+def test_remove_files_keeps_the_system_that_fails(tree, db, monkeypatch):
+    monkeypatch.setattr(rdb, "dict_kinds", [])
+    original = rdb.read_file
+    def other_file(con, dicts, calc_id, kind):
+        name, content = original(con, dicts, calc_id, kind)
+        if kind == "input" and name == "0401.py":
+            content += b"x"
+        return name, content
+    monkeypatch.setattr(rdb, "read_file", other_file)
+    before  = snapshot(os.path.join(tree, mp2_sp))
+    con     = rdb.open_db(db, readonly=False)
+    summary = rdb.add_calcs(con, tree, "MP2", "aug-cc-pvtz", monoq=monoq, remove_files=True)
+    con.close()
+    assert summary["added"] == 2 and summary["removed"] == 2 and summary["kept"] == 1
+    assert len(summary["remove_problems"]) == 1 and "0401.py" in summary["remove_problems"][0]
+    assert os.listdir(os.path.join(tree, mp2_opt)) == []
+    assert snapshot(os.path.join(tree, mp2_sp)) == before
+
+def test_remove_files_interrupted(tree, db, monkeypatch):
+    # The systems that were done stay done
+    monkeypatch.setattr(rdb, "dict_kinds", [])
+    original = rdb.read_calc
+    def interrupt(job):
+        if job["index"] == "0401":
+            raise KeyboardInterrupt()
+        return original(job)
+    monkeypatch.setattr(rdb, "read_calc", interrupt)
+    before = snapshot(os.path.join(tree, mp2_sp))
+    con    = rdb.open_db(db, readonly=False)
+    with pytest.raises(KeyboardInterrupt):
+        rdb.add_calcs(con, tree, "MP2", "aug-cc-pvtz", monoq=monoq, remove_files=True)
+    assert [ row[3] for row in rdb.select_calcs(con, {}) ] == [ "monomer-opt" ]
+    assert rdb.verify_db(con) == []
+    con.close()
+    assert os.listdir(os.path.join(tree, mp2_opt)) == []
+    assert snapshot(os.path.join(tree, mp2_sp)) == before
+    # The rest is added later
+    monkeypatch.setattr(rdb, "read_calc", original)
+    summary = add_all(db, tree, remove_files=True)
+    assert summary["added"] == ncalc - 1 and summary["present"] == 1 and summary["remove_problems"] == []
+
 # ----------------------------------------------------------------------
 # energies, sql, remove
 # ----------------------------------------------------------------------
