@@ -3,8 +3,9 @@
 '''Manage databases with the results of Psi4 calculations.
 
 A database is one SQLite file. For each calculation it holds the Psi4
-log file, the input script, the content of results.json and, for ESP
-calculations, the grid and the potential on it. The files are compressed
+log file, the input script, the content of results.json, the output files
+of run_calcs.py (name.out, or name-output.xyz of an optimization) and, for
+ESP calculations, the grid and the potential on it. The files are compressed
 with zstd. The energies are stored as numbers as well, such that they
 can be queried without unpacking anything.
 
@@ -29,8 +30,11 @@ default_ncore    = 4
 complexes        = [ "monomer", "dimer" ]
 calcs            = [ "opt", "sp", "scans", "esp" ]
 # Kinds of files of a calculation and the kinds extracted by default
-all_kinds        = [ "input", "log", "results", "grid", "esp" ]
+all_kinds        = [ "input", "log", "results", "out", "xyz", "grid", "esp" ]
 esp_files        = { "grid": "grid.dat", "esp": "grid_esp.dat" }
+# The output files that run_calcs.py checks to see that a calculation
+# finished, by the ending after the name of the calculation
+out_files        = { "out": ".out", "xyz": "-output.xyz" }
 results_json     = "results.json"
 # A dictionary for compression is trained for these kinds of files, on at
 # most this number of files and bytes, and not at all for fewer files.
@@ -309,6 +313,8 @@ def read_calc(job:dict)->dict:
     # The files to store as they are on disk
     disk  = { "log": ( logfile, logdata ) }
     names = { "input": index + ".py" }
+    for kind, ending in out_files.items():
+        names[kind] = index + ending
     if job["calc"] == "esp":
         names.update(esp_files)
     for kind, name in names.items():
@@ -502,12 +508,12 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
     compounds; by default it is taken from alexandria.json.
 
     With update, a calculation that is in the database is replaced if
-    its log file, input script or ESP files on disk differ from those in
-    the database, provided that the log file is correct.
+    its log file, input script, output files or ESP files on disk differ
+    from those in the database, provided that the log file is correct.
 
     With remove_files the files on disk that were stored (log file,
-    input script and ESP files, not results.json) are deleted afterwards,
-    see remove_stored_files.
+    input script, output files and ESP files, not results.json) are
+    deleted afterwards, see remove_stored_files.
 
     Returns a dictionary with the number of calculations that were
     added ("added"), replaced ("updated") and present already
@@ -1274,14 +1280,14 @@ def write_molprop_file(data, name:str, sel:dict, output:str, logfn:str, options:
 # ----------------------------------------------------------------------
 
 def extract_calcs(data, sel:dict, outdir:str, esp:bool=False)->dict:
-    '''Write the log file, the input script and results.json of the
-    selected calculations of a data set or open database below outdir, in the directory layout of
+    '''Write the log file, the input script, the output files and
+    results.json of the selected calculations of a data set or open database below outdir, in the directory layout of
     run_calcs.py, and the ESP files as well if esp is set. Existing files
     are not overwritten. Returns the number of calculations and of files
     written and the list of files that exist already.'''
     outdir  = os.path.abspath(outdir)
     data    = as_dataset(data)
-    kinds   = [ "input", "log", "results" ]
+    kinds   = [ "input", "log", "results" ] + list(out_files.keys())
     if esp:
         kinds += list(esp_files.keys())
     summary = { "calcs": 0, "files": 0, "existing": [] }
@@ -1773,8 +1779,8 @@ def parse_args():
     p.add_argument("-basis", "--basis", help="Basis set, including -fc for frozen core calculations", type=str, required=True)
     p.add_argument("-dir", "--dir", help="Directory in which the directory METHOD-BASIS is, default the current directory", type=str, default=".")
     p.add_argument("-write_json", "--write_json", help="Write %s in the directory of each calculation that is added as well, for scripts that read it, like json2curve.py" % results_json, action="store_true")
-    p.add_argument("-update", "--update", help="Replace a calculation that is in the database if its log file, input script or ESP files on disk differ from those in the database, provided that the log file is correct", action="store_true")
-    p.add_argument("-remove_files", "--remove_files", help="Delete the log file, the input script and the ESP files of the calculations that were added from disk. Each file is first read back from the database and compared to the file on disk, and nothing is deleted if any of them differs. Other files, like %s, and the directories are left." % results_json, action="store_true")
+    p.add_argument("-update", "--update", help="Replace a calculation that is in the database if its log file, input script, output file (.out or -output.xyz) or ESP files on disk differ from those in the database, provided that the log file is correct", action="store_true")
+    p.add_argument("-remove_files", "--remove_files", help="Delete the log file, the input script, the output file (.out or -output.xyz) and the ESP files of the calculations that were added from disk. Only run_calcs.py -conf -db then sees that these calculations finished. Each file is first read back from the database and compared to the file on disk, and nothing is deleted if any of them differs. Other files, like %s, and the directories are left." % results_json, action="store_true")
     p.add_argument("-level", "--level", help="Compression level of zstd, default %d" % default_level, type=int, default=default_level)
     p.add_argument("-ncore", "--ncore", help="Number of cores to read log files with, default %d" % default_ncore, type=int, default=default_ncore)
     deflog = "results_db.log"
@@ -1840,7 +1846,7 @@ def parse_args():
     p.set_defaults(func=cmd_info)
 
     p = sub.add_parser("extract", help="Write the files of calculations to a directory",
-                       description="Write the log file, the input script and %s of the selected calculations in the directory layout of run_calcs.py. Existing files are not overwritten." % results_json)
+                       description="Write the log file, the input script, the output files and %s of the selected calculations in the directory layout of run_calcs.py. Existing files are not overwritten." % results_json)
     p.add_argument("database", metavar="DATABASE", nargs="+", help="The database, or several databases or a manifest of them to read as one data set")
     add_selection_args(p)
     p.add_argument("-o", "--output", help="Directory to write to", type=str, required=True)

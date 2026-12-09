@@ -155,7 +155,8 @@ the flag -write_json, or extract them from a database.
 
 ## Storing calculations in a results database
 Finished calculations can be stored in a results database, a single file that holds the Psi4 log file,
-the input script and the content of *results.json* of many calculations in compressed form, and for
+the input script, the output file of *run_calcs.py* (*i.out*, or *i-output.xyz* of an optimization)
+and the content of *results.json* of many calculations in compressed form, and for
 ESP calculations the files *grid.dat* and *grid_esp.dat* as well. A database takes less space than the
 directories, it is one file to copy or share, and the energies in it can be looked up without unpacking anything.
 
@@ -171,12 +172,14 @@ calculations have finished. No file in the directories is changed or removed. Wi
 *results.json* files are written to the directories too.
 
 Two more flags of this command change what is there, in the database or on disk:
-- With -update a calculation that is in the database already is replaced if its log file, input script or
-  ESP files on disk differ from those in the database, provided that the new log file is correct.
-- With -remove_files the log file, the input script and the ESP files of the calculations that were just
-  added are deleted from the directories. Each file is first read back from the database and compared to
-  the file on disk, and nothing at all is deleted if any of them differs. Other files, like *results.json*,
-  and the directories stay.
+- With -update a calculation that is in the database already is replaced if its log file, input script,
+  output file or ESP files on disk differ from those in the database, provided that the new log file is correct.
+- With -remove_files the log file, the input script, the output file and the ESP files of the calculations
+  that were just added are deleted from the directories. Each file is first read back from the database and
+  compared to the file on disk, and nothing at all is deleted if any of them differs. Other files, like
+  *results.json*, and the directories stay. Without the output file only *run_calcs.py -conf -db* with this
+  database sees that a calculation has finished; *run_calcs.py -conf* without it runs the calculation again.
+  Calculations added before the output files were stored get them with -update.
 
 To see what is in a database:
 ```
