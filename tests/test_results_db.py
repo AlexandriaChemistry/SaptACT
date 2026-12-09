@@ -770,19 +770,29 @@ def test_add_update(tree, db):
     summary = add_all(db, tree, update=True)
     assert summary["updated"] == 0 and summary["present"] == ncalc and summary["skipped"] == []
 
-def test_remove_files(tree, db, tmp_path):
-    # A file that is not stored
-    extra = os.path.join(tree, sapt, "0201", "0201.out")
-    with open(extra, "w") as outf:
+def write_output_files(tree:str)->str:
+    '''Write the output files of run_calcs.py for two calculations and
+    a file that is not stored. Returns the path of the latter.'''
+    with open(os.path.join(tree, sapt, "0201", "0201.out"), "w") as outf:
         outf.write("Energy 1.0\n")
+    with open(os.path.join(tree, sapt, "0202", "0202-output.xyz"), "w") as outf:
+        outf.write("    1\n-1.0\n   He  0.0  0.0  0.0\n")
+    extra = os.path.join(tree, sapt, "0201", "slurm-1.out")
+    with open(extra, "w") as outf:
+        outf.write("Not a result\n")
+    return extra
+
+def test_remove_files(tree, db, tmp_path):
+    extra   = write_output_files(tree)
     before  = snapshot(tree)
     summary = add_all(db, tree, write_json=True, remove_files=True)
     assert summary["added"] == ncalc and summary["remove_problems"] == []
-    # Log files and input scripts of all calculations and two ESP files
-    assert summary["removed"] == 2*ncalc + 2
+    # Log files and input scripts of all calculations, two output files
+    # and two ESP files
+    assert summary["removed"] == 2*ncalc + 4
     after = snapshot(tree)
     left  = [ os.path.basename(name) for name in after ]
-    assert sorted(left) == sorted([ "results.json" ]*ncalc + [ "0201.out" ])
+    assert sorted(left) == sorted([ "results.json" ]*ncalc + [ "slurm-1.out" ])
     assert after[os.path.relpath(extra, tree)] == before[os.path.relpath(extra, tree)]
     # All that was deleted comes back out of the database
     con    = rdb.open_db(db)
@@ -792,7 +802,8 @@ def test_remove_files(tree, db, tmp_path):
     con.close()
     restored = snapshot(outdir)
     for name, content in before.items():
-        if name.endswith(".out"):
+        if name.endswith("slurm-1.out"):
+            assert not name in restored
             continue
         if name.endswith(".gz"):
             assert gzip.decompress(restored[name]) == gzip.decompress(content)
@@ -803,6 +814,24 @@ def test_remove_files(tree, db, tmp_path):
     assert summary["added"] == 0 and summary["present"] == ncalc and summary["removed"] == 0
     assert summary["skipped"] == []
     assert snapshot(tree) == after
+
+def test_update_adds_output_files(tree, db):
+    # Calculations stored before their output files were
+    summary = add_all(db, tree)
+    assert summary["added"] == ncalc
+    write_output_files(tree)
+    summary = add_all(db, tree)
+    assert summary["present"] == ncalc
+    summary = add_all(db, tree, update=True, remove_files=True)
+    assert summary["updated"] == 2 and summary["present"] == ncalc - 2
+    assert summary["remove_problems"] == []
+    con  = rdb.open_db(db)
+    rows = con.execute("SELECT idx, kind, name FROM calc JOIN file ON calc.id = calc_id WHERE kind IN ('out', 'xyz') ORDER BY idx").fetchall()
+    assert rows == [ ( "0201", "out", "0201.out" ), ( "0202", "xyz", "0202-output.xyz" ) ]
+    assert rdb.verify_db(con) == []
+    con.close()
+    assert not os.path.exists(os.path.join(tree, sapt, "0201", "0201.out"))
+    assert not os.path.exists(os.path.join(tree, sapt, "0202", "0202-output.xyz"))
 
 def test_remove_files_only_of_what_was_added(tree, db):
     add_all(db, tree)
