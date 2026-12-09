@@ -441,6 +441,10 @@ class Writer:
             else:
                 self.insert_file(calc_id, kind, name, data)
 
+    def waiting(self)->bool:
+        '''Whether files wait for a dictionary and are not stored yet.'''
+        return len(self.pending) > 0
+
     def finish(self):
         for kind in list(self.pending.keys()):
             self.train(kind)
@@ -502,7 +506,8 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
               level:int=default_level, ncore:int=1, write_json:bool=False,
               update:bool=False, remove_files:bool=False)->dict:
     '''Add the correct calculations below the directory method-basis in
-    topdir to the database, in one transaction.
+    topdir to the database, in one transaction, or with remove_files in
+    one transaction per system.
 
     monoq holds charge, multiplicity and number of atoms of the
     compounds; by default it is taken from alexandria.json.
@@ -513,12 +518,20 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
 
     With remove_files the files on disk that were stored (log file,
     input script, output files and ESP files, not results.json) are
-    deleted afterwards, see remove_stored_files.
+    deleted as soon as all calculations of a system (calculation type
+    and system) have been stored and committed, see remove_stored_files.
+    In a new database the files of the first calculations wait for the
+    dictionaries to be trained; the systems of those are committed and
+    their files deleted after that. If a file of a system does not pass
+    the checks, none of the files of that system is deleted ("kept"
+    counts those systems). A run that is interrupted keeps the systems
+    that were committed.
 
     Returns a dictionary with the number of calculations that were
     added ("added"), replaced ("updated") and present already
     ("present"), the number of files written with write_json ("json")
-    and deleted with remove_files ("removed"), and lists of ( reason,
+    and deleted with remove_files ("removed"), the number of systems of
+    which files were kept because of problems ("kept"), and lists of ( reason,
     directory, details ) for calculations that were skipped ("skipped"),
     of ( note, directory ) for remarks on those that were added
     ("notes"), and of the problems that kept remove_files from deleting
@@ -533,7 +546,7 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
             monoq = p4r.get_monoq(source)
         except ImportError as err:
             raise DBError("Adding calculations needs the Python modules of ACT-utilities (%s)" % str(err))
-    summary = { "added": 0, "updated": 0, "present": 0, "json": 0, "removed": 0,
+    summary = { "added": 0, "updated": 0, "present": 0, "json": 0, "removed": 0, "kept": 0,
                 "skipped": [], "notes": [], "remove_problems": [], "compounds": source }
     present = {}
     for calctype, system, index in con.execute("SELECT calctype, system, idx FROM calc WHERE method = ? AND basis = ?",
@@ -595,7 +608,33 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
     zs      = Zstd()
     nworker = min(ncore, cpu_count(), len(jobs))
     pool    = None
+    # The jobs of a system are next to each other; count down how many
+    # of each are still to come
+    togo    = {}
+    for job in jobs:
+        key = ( job["calctype"], job["system"] )
+        togo[key] = togo.get(key, 0) + 1
+    # The files of the systems that are complete but not committed yet
     stored  = []
+
+    def remove_committed(more:bool):
+        '''Commit, delete the files of the complete systems and, if
+        more is set, start the next transaction.'''
+        con.execute("COMMIT")
+        bysystem = {}
+        for item in stored:
+            bysystem.setdefault(( item[0], item[1] ), []).append(item)
+        for items in bysystem.values():
+            nremoved, problems = remove_stored_files(con, zs, method, basis, items)
+            summary["removed"] += nremoved
+            if len(problems) > 0:
+                summary["remove_problems"] += problems
+                if nremoved == 0:
+                    summary["kept"] += 1
+        stored.clear()
+        if more:
+            con.execute("BEGIN IMMEDIATE")
+
     con.execute("BEGIN IMMEDIATE")
     try:
         writer = Writer(con, zs, level)
@@ -604,45 +643,57 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
             calcs_read = pool.imap(read_calc, jobs, chunksize=4)
         else:
             calcs_read = map(read_calc, jobs)
+        # The files of the system that is being read
+        system = []
         for job in calcs_read:
+            key     = ( job["calctype"], job["system"] )
             replace = job.get("stored") is not None
+            togo[key] -= 1
             if job["unchanged"]:
                 summary["present"] += 1
-                continue
-            if job["reason"] is not None:
+            elif job["reason"] is not None:
                 reason = job["reason"]
                 if replace:
                     reason += ", the calculation in the database is kept"
                 summary["skipped"].append(( reason, job["dir"], job["notes"] ))
-                continue
-            if replace:
-                writer.remove(method, basis, job)
-                summary["updated"] += 1
             else:
-                summary["added"] += 1
-            writer.add(method, basis, job)
-            stored.append(( job["calctype"], job["system"], job["index"], job["paths"] ))
-            if job.get("wrote_json", False):
-                summary["json"] += 1
-            if not "input" in job["files"]:
-                summary["notes"].append(( "no input script %s.py" % job["index"], job["dir"] ))
-            if job["calc"] == "esp":
-                for kind, name in esp_files.items():
-                    if not kind in job["files"]:
-                        summary["notes"].append(( "no file %s" % name, job["dir"] ))
-            for note in job["notes"]:
-                summary["notes"].append(( note, job["dir"] ))
+                if replace:
+                    writer.remove(method, basis, job)
+                    summary["updated"] += 1
+                else:
+                    summary["added"] += 1
+                writer.add(method, basis, job)
+                system.append(( job["calctype"], job["system"], job["index"], job["paths"] ))
+                if job.get("wrote_json", False):
+                    summary["json"] += 1
+                if not "input" in job["files"]:
+                    summary["notes"].append(( "no input script %s.py" % job["index"], job["dir"] ))
+                if job["calc"] == "esp":
+                    for kind, name in esp_files.items():
+                        if not kind in job["files"]:
+                            summary["notes"].append(( "no file %s" % name, job["dir"] ))
+                for note in job["notes"]:
+                    summary["notes"].append(( note, job["dir"] ))
+            if togo[key] == 0:
+                # All calculations of this system have been read
+                stored.extend(system)
+                system.clear()
+                if remove_files and len(stored) > 0 and not writer.waiting():
+                    remove_committed(True)
         writer.finish()
-        con.execute("COMMIT")
+        if remove_files:
+            remove_committed(False)
+        else:
+            con.execute("COMMIT")
     except BaseException:
-        con.execute("ROLLBACK")
+        # Only the systems that were not committed yet are lost
+        if con.in_transaction:
+            con.execute("ROLLBACK")
         raise
     finally:
         if pool:
             pool.terminate()
             pool.join()
-    if remove_files:
-        summary["removed"], summary["remove_problems"] = remove_stored_files(con, zs, method, basis, stored)
     return summary
 
 # ----------------------------------------------------------------------
@@ -1433,12 +1484,9 @@ def cmd_add(args):
     if args.remove_files:
         if len(summary["remove_problems"]) == 0:
             print("Deleted %d files that are in the database now" % summary["removed"])
-        elif summary["removed"] == 0:
-            print("No files were deleted, since %d of them could not be checked against the database" %
-                  len(summary["remove_problems"]))
         else:
-            print("Deleted %d files that are in the database now, %d could not be deleted" %
-                  ( summary["removed"], len(summary["remove_problems"]) ))
+            print("Deleted %d files that are in the database now; %d files did not pass the checks or could not be deleted, all files of %d systems were kept" %
+                  ( summary["removed"], len(summary["remove_problems"]), summary["kept"] ))
     for key, title in [ ( "skipped", "Skipped" ), ( "notes", "Remarks on calculations that were added" ) ]:
         count = {}
         for item in summary[key]:
@@ -1780,7 +1828,7 @@ def parse_args():
     p.add_argument("-dir", "--dir", help="Directory in which the directory METHOD-BASIS is, default the current directory", type=str, default=".")
     p.add_argument("-write_json", "--write_json", help="Write %s in the directory of each calculation that is added as well, for scripts that read it, like json2curve.py" % results_json, action="store_true")
     p.add_argument("-update", "--update", help="Replace a calculation that is in the database if its log file, input script, output file (.out or -output.xyz) or ESP files on disk differ from those in the database, provided that the log file is correct", action="store_true")
-    p.add_argument("-remove_files", "--remove_files", help="Delete the log file, the input script, the output file (.out or -output.xyz) and the ESP files of the calculations that were added from disk. Only run_calcs.py -conf -db then sees that these calculations finished. Each file is first read back from the database and compared to the file on disk, and nothing is deleted if any of them differs. Other files, like %s, and the directories are left." % results_json, action="store_true")
+    p.add_argument("-remove_files", "--remove_files", help="Delete the log file, the input script, the output file (.out or -output.xyz) and the ESP files of the calculations that were added from disk. Only run_calcs.py -conf -db then sees that these calculations finished. The files are deleted per system, as soon as all its calculations are stored and committed. Each file is first read back from the database and compared to the file on disk, and no file of a system is deleted if any of them differs. Other files, like %s, and the directories are left." % results_json, action="store_true")
     p.add_argument("-level", "--level", help="Compression level of zstd, default %d" % default_level, type=int, default=default_level)
     p.add_argument("-ncore", "--ncore", help="Number of cores to read log files with, default %d" % default_ncore, type=int, default=default_ncore)
     deflog = "results_db.log"
