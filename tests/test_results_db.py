@@ -833,6 +833,57 @@ def test_update_adds_output_files(tree, db):
     assert not os.path.exists(os.path.join(tree, sapt, "0201", "0201.out"))
     assert not os.path.exists(os.path.join(tree, sapt, "0202", "0202-output.xyz"))
 
+def content_of(con)->list:
+    '''The files of all calculations, by size and checksum.'''
+    return con.execute("SELECT method, basis, calctype, system, idx, kind, name, size, sha256 FROM calc JOIN file ON calc.id = calc_id ORDER BY 1, 2, 3, 4, 5, 6").fetchall()
+
+def test_update_without_log_file(tree, db, tmp_path):
+    # Calculations stored and removed by an older version, that left the
+    # output files on disk
+    summary = add_all(db, tree, remove_files=True)
+    assert summary["added"] == ncalc and summary["remove_problems"] == []
+    write_output_files(tree)
+    out = os.path.join(tree, sapt, "0201", "0201.out")
+    xyz = os.path.join(tree, sapt, "0202", "0202-output.xyz")
+    content = { out: read_bytes(out), xyz: read_bytes(xyz) }
+    # Without -update nothing happens
+    summary = add_all(db, tree, remove_files=True)
+    assert summary["present"] == ncalc and summary["completed"] == 0 and summary["removed"] == 0
+    summary = add_all(db, tree, update=True, remove_files=True)
+    assert summary["present"] == ncalc and summary["completed"] == 2 and summary["updated"] == 0
+    assert summary["removed"] == 2 and summary["remove_problems"] == [] and summary["conflicts"] == []
+    assert not os.path.exists(out) and not os.path.exists(xyz)
+    assert os.path.exists(os.path.join(tree, sapt, "0201", "slurm-1.out"))
+    con = rdb.open_db(db)
+    assert rdb.verify_db(con) == []
+    outdir = str(tmp_path / "out")
+    rdb.extract_calcs(con, {}, outdir)
+    con.close()
+    for path, data in content.items():
+        assert read_bytes(os.path.join(outdir, os.path.relpath(path, tree))) == data
+    # Again, nothing is left to add
+    summary = add_all(db, tree, update=True, remove_files=True)
+    assert summary["present"] == ncalc and summary["completed"] == 0 and summary["removed"] == 0
+
+def test_update_without_log_file_conflict(tree, db):
+    add_all(db, tree)
+    con    = rdb.open_db(db)
+    stored = content_of(con)
+    con.close()
+    # The log file is gone and the input script changed
+    os.remove(os.path.join(tree, sapt, "0202", "0202.log.gz"))
+    script = os.path.join(tree, sapt, "0202", "0202.py")
+    with open(script, "ab") as outf:
+        outf.write(b"# changed\n")
+    before  = snapshot(tree)
+    summary = add_all(db, tree, update=True, remove_files=True)
+    assert summary["present"] == ncalc and summary["completed"] == 0 and summary["updated"] == 0
+    assert summary["conflicts"] == [ ( "differs from the file in the database, no log file to tell which is right", script ) ]
+    assert snapshot(tree) == before
+    con = rdb.open_db(db)
+    assert content_of(con) == stored
+    con.close()
+
 def test_remove_files_only_of_what_was_added(tree, db):
     add_all(db, tree)
     copy_calc(tree, os.path.join(sapt, "0201"), "0301")

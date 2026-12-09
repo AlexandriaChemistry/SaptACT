@@ -274,6 +274,23 @@ def read_plain_file(path:str):
     with open(path, "rb") as inf:
         return inf.read()
 
+def other_files(job:dict)->dict:
+    '''The files of a calculation apart from the log file that are on
+    disk, as a dictionary from kind to ( path, content ).'''
+    index = job["index"]
+    names = { "input": index + ".py" }
+    for kind, ending in out_files.items():
+        names[kind] = index + ending
+    if job["calc"] == "esp":
+        names.update(esp_files)
+    files = {}
+    for kind, name in names.items():
+        path = os.path.join(job["dir"], name)
+        data = read_plain_file(path)
+        if data is not None:
+            files[kind] = ( path, data )
+    return files
+
 def read_calc(job:dict)->dict:
     '''Read the files of one calculation and interpret the log file.
     Returns the job with the content of the files, or with the reason
@@ -282,7 +299,10 @@ def read_calc(job:dict)->dict:
     For a calculation that is in the database already the job holds,
     under "stored", the size and checksum of its files there. The log
     file is then interpreted only if a file on disk differs from those,
-    otherwise "unchanged" is set.'''
+    otherwise "unchanged" is set. Without a log file on disk the other
+    files of such a calculation that are not in the database yet are
+    returned under "extra", to be added to the calculation, and files
+    that differ from those in the database under "conflicts".'''
     inddir = job["dir"]
     index  = job["index"]
     stored = job.get("stored")
@@ -291,13 +311,24 @@ def read_calc(job:dict)->dict:
     job["reason"]    = None
     job["notes"]     = []
     job["unchanged"] = False
+    job["extra"]     = {}
+    job["conflicts"] = []
     logfile, msg = p4r.find_log(inddir, index)
     if logfile is None:
         if not msg.startswith("No log file"):
             job["reason"] = "both a .log and a .log.gz file"
         elif stored is not None:
-            # The files of a calculation in the database may be gone
+            # The log file of a calculation in the database may be
+            # gone, for instance deleted by remove_files, while other
+            # files are still there
             job["unchanged"] = True
+            for kind, ( path, data ) in other_files(job).items():
+                if not kind in stored:
+                    job["extra"][kind] = ( os.path.basename(path), data )
+                    job["paths"][kind] = path
+                elif (stored[kind][0] != len(data) or
+                      stored[kind][1] != hashlib.sha256(data).digest()):
+                    job["conflicts"].append(path)
         else:
             job["reason"] = "no log file"
         return job
@@ -312,16 +343,7 @@ def read_calc(job:dict)->dict:
         return job
     # The files to store as they are on disk
     disk  = { "log": ( logfile, logdata ) }
-    names = { "input": index + ".py" }
-    for kind, ending in out_files.items():
-        names[kind] = index + ending
-    if job["calc"] == "esp":
-        names.update(esp_files)
-    for kind, name in names.items():
-        path = os.path.join(inddir, name)
-        data = read_plain_file(path)
-        if data is not None:
-            disk[kind] = ( path, data )
+    disk.update(other_files(job))
     if stored is not None:
         changed = False
         for kind, ( path, data ) in disk.items():
@@ -431,7 +453,12 @@ class Writer:
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 self.con.execute("INSERT INTO energy VALUES (?, ?, ?)",
                                  ( calc_id, self.term_id(name), float(value) ))
-        for kind, ( name, data ) in job["files"].items():
+        self.add_files(calc_id, job["files"])
+
+    def add_files(self, calc_id:int, files:dict):
+        '''Add files, a dictionary from kind to ( name, content ), to a
+        calculation.'''
+        for kind, ( name, data ) in files.items():
             if kind in self.pending:
                 self.pending[kind].append(( calc_id, name, data ))
                 self.npbytes[kind] += len(data)
@@ -440,6 +467,13 @@ class Writer:
                     self.train(kind)
             else:
                 self.insert_file(calc_id, kind, name, data)
+
+    def complete(self, method:str, basis:str, job:dict):
+        '''Add the files in job["extra"] to the calculation of the job
+        in the database.'''
+        row = self.con.execute("SELECT id FROM calc WHERE method = ? AND basis = ? AND calctype = ? AND system = ? AND idx = ?",
+                               ( method, basis, job["calctype"], job["system"], job["index"] )).fetchone()
+        self.add_files(row[0], job["extra"])
 
     def waiting(self)->bool:
         '''Whether files wait for a dictionary and are not stored yet.'''
@@ -515,6 +549,11 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
     With update, a calculation that is in the database is replaced if
     its log file, input script, output files or ESP files on disk differ
     from those in the database, provided that the log file is correct.
+    If its log file is not on disk, for instance since it was deleted
+    with remove_files, the other files on disk that are not in the
+    database yet are added to the calculation ("completed" counts
+    those calculations), and files that differ from those in the
+    database are left alone and listed ("conflicts").
 
     With remove_files the files on disk that were stored (log file,
     input script, output files and ESP files, not results.json) are
@@ -546,8 +585,8 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
             monoq = p4r.get_monoq(source)
         except ImportError as err:
             raise DBError("Adding calculations needs the Python modules of ACT-utilities (%s)" % str(err))
-    summary = { "added": 0, "updated": 0, "present": 0, "json": 0, "removed": 0, "kept": 0,
-                "skipped": [], "notes": [], "remove_problems": [], "compounds": source }
+    summary = { "added": 0, "updated": 0, "present": 0, "completed": 0, "json": 0, "removed": 0, "kept": 0,
+                "conflicts": [], "skipped": [], "notes": [], "remove_problems": [], "compounds": source }
     present = {}
     for calctype, system, index in con.execute("SELECT calctype, system, idx FROM calc WHERE method = ? AND basis = ?",
                                                ( method, basis )):
@@ -651,6 +690,12 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
             togo[key] -= 1
             if job["unchanged"]:
                 summary["present"] += 1
+                for path in job["conflicts"]:
+                    summary["conflicts"].append(( "differs from the file in the database, no log file to tell which is right", path ))
+                if len(job["extra"]) > 0:
+                    writer.complete(method, basis, job)
+                    summary["completed"] += 1
+                    system.append(( job["calctype"], job["system"], job["index"], job["paths"] ))
             elif job["reason"] is not None:
                 reason = job["reason"]
                 if replace:
@@ -1479,6 +1524,8 @@ def cmd_add(args):
         print("Replaced %d calculations of which the files had changed" % summary["updated"])
     if summary["present"] > 0:
         print("%d calculations were in the database already" % summary["present"])
+    if summary["completed"] > 0:
+        print("Added files to %d of those of which the log file is gone" % summary["completed"])
     if args.write_json:
         print("Wrote %d %s files" % ( summary["json"], results_json ))
     if args.remove_files:
@@ -1487,7 +1534,8 @@ def cmd_add(args):
         else:
             print("Deleted %d files that are in the database now; %d files did not pass the checks or could not be deleted, all files of %d systems were kept" %
                   ( summary["removed"], len(summary["remove_problems"]), summary["kept"] ))
-    for key, title in [ ( "skipped", "Skipped" ), ( "notes", "Remarks on calculations that were added" ) ]:
+    for key, title in [ ( "skipped", "Skipped" ), ( "notes", "Remarks on calculations that were added" ),
+                        ( "conflicts", "Files that were left alone" ) ]:
         count = {}
         for item in summary[key]:
             count[item[0]] = count.get(item[0], 0) + 1
@@ -1495,7 +1543,7 @@ def cmd_add(args):
             print("%s:" % title)
             for reason in sorted(count.keys()):
                 print("  %6d  %s" % ( count[reason], reason ))
-    if len(summary["skipped"]) + len(summary["notes"]) + len(summary["remove_problems"]) > 0:
+    if len(summary["skipped"]) + len(summary["notes"]) + len(summary["conflicts"]) + len(summary["remove_problems"]) > 0:
         with open(args.log, "w") as outf:
             if source["file"] is not None:
                 outf.write("Compounds from %s (%d compounds)\n" % ( source["file"], source["compounds"] ))
@@ -1507,6 +1555,8 @@ def cmd_add(args):
                     outf.write("    %s\n" % detail.strip())
             for note, path in summary["notes"]:
                 outf.write("Added %s: %s\n" % ( path, note ))
+            for conflict, path in summary["conflicts"]:
+                outf.write("Left alone %s: %s\n" % ( path, conflict ))
         print("Please check %s for the details" % args.log)
 
 def cmd_list(args):
@@ -1827,7 +1877,7 @@ def parse_args():
     p.add_argument("-basis", "--basis", help="Basis set, including -fc for frozen core calculations", type=str, required=True)
     p.add_argument("-dir", "--dir", help="Directory in which the directory METHOD-BASIS is, default the current directory", type=str, default=".")
     p.add_argument("-write_json", "--write_json", help="Write %s in the directory of each calculation that is added as well, for scripts that read it, like json2curve.py" % results_json, action="store_true")
-    p.add_argument("-update", "--update", help="Replace a calculation that is in the database if its log file, input script, output file (.out or -output.xyz) or ESP files on disk differ from those in the database, provided that the log file is correct", action="store_true")
+    p.add_argument("-update", "--update", help="Replace a calculation that is in the database if its log file, input script, output file (.out or -output.xyz) or ESP files on disk differ from those in the database, provided that the log file is correct. Without a log file on disk, the input script, output file and ESP files that are not in the database yet are added to the calculation, and files that differ from those in the database are left alone", action="store_true")
     p.add_argument("-remove_files", "--remove_files", help="Delete the log file, the input script, the output file (.out or -output.xyz) and the ESP files of the calculations that were added from disk. Only run_calcs.py -conf -db then sees that these calculations finished. The files are deleted per system, as soon as all its calculations are stored and committed. Each file is first read back from the database and compared to the file on disk, and no file of a system is deleted if any of them differs. Other files, like %s, and the directories are left." % results_json, action="store_true")
     p.add_argument("-level", "--level", help="Compression level of zstd, default %d" % default_level, type=int, default=default_level)
     p.add_argument("-ncore", "--ncore", help="Number of cores to read log files with, default %d" % default_ncore, type=int, default=default_ncore)
