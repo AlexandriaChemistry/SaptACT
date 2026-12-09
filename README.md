@@ -117,6 +117,18 @@ in the queue. When there are more conformations in the file than before, the new
 series. A directory with an input script for another structure, for instance from an earlier set of
 conformations, is left alone and reported.
 
+A calculation has finished when its file *i.out* has the energy (*i-output.xyz* for an optimization).
+To store the calculations that finished in a results database while the series continues, give that
+database with -db:
+```
+./results_db.py add mydata.db -method MP2 -basis aug-cc-pvtz -remove_files
+./run_calcs.py -monomers monomers.dat -method MP2 -basis aug-cc-pvtz -conf -db mydata.db
+```
+Calculations in the database, for the same method and basis set, then count as finished, also when
+their files were removed or their directory is gone, so these two commands can be repeated in any order.
+A calculation in the database of another structure than the conformation with its number is left alone
+and reported, as is a directory with another structure.
+
 The memory for Psi4 is determined by each job when it starts: 80% (flag -memfrac) of the lowest of
 the memory limit of its control group, which is what Slurm enforces, the memory Slurm gave the job
 and the memory available on the machine. The job prints the amount. On a shared partition, such as
