@@ -174,6 +174,10 @@ calculations have finished. No file in the directories is changed or removed. Wi
 Two more flags of this command change what is there, in the database or on disk:
 - With -update a calculation that is in the database already is replaced if its log file, input script,
   output file or ESP files on disk differ from those in the database, provided that the new log file is correct.
+  When the log file is gone, for instance deleted with -remove_files, the files of that calculation that
+  are not in the database yet, like an *i.out* left by an older version of this script, are added to it.
+  A file that differs from the one in the database is then left alone and listed, since there is no log
+  file to tell which one is right.
 - With -remove_files the log file, the input script, the output file and the ESP files of the calculations
   that were just added are deleted from the directories. This is done per system (a compound or a dimer),
   as soon as all its calculations are stored and committed, such that the number of files goes down while the
