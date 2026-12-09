@@ -319,3 +319,77 @@ def test_memory_flags(root, flags):
                            "-method", "MP2", "-basis", "aug-cc-pvtz", "-conf" ] + flags,
                          cwd=root, capture_output=True, text=True)
     assert run.returncode != 0 and "Traceback" not in run.stderr
+
+# ----------------------------------------------------------------------
+# Calculations in a results database count as finished (-db)
+# ----------------------------------------------------------------------
+
+def store_calcs(root, names:list)->str:
+    '''Put a Psi4 log file of water from the tests of results_db.py in
+    the directories names of the series and add them to a new results
+    database, removing the files that were stored. Returns its path.'''
+    sys.path.insert(0, saptact)
+    import results_db as rdb
+    mydir = root / lot / "monomer-sp" / monomer
+    log   = os.path.join(here, "data", lot, "monomer-sp", "water", "0401", "0401.log.gz")
+    for name in names:
+        shutil.copyfile(log, mydir / name / (name + ".log.gz"))
+    path = rdb.create_db(str(root / "results"))
+    con  = rdb.open_db(path, readonly=False)
+    try:
+        summary = rdb.add_calcs(con, str(root), "MP2", "aug-cc-pvtz",
+                                monoq={ monomer: { "charge": 0, "mult": 1, "natom": 3 } },
+                                remove_files=True)
+    finally:
+        con.close()
+    assert summary["added"] == len(names) and summary["remove_problems"] == []
+    for name in names:
+        # The log file and the input script are gone
+        assert not os.path.exists(mydir / name / (name + ".log.gz"))
+        assert not os.path.exists(mydir / name / (name + ".py"))
+    return path
+
+def test_finished_in_database(root):
+    mydir  = root / lot / "monomer-sp" / monomer
+    series = mydir / (monomer + "-series.py")
+    run_calcs(root)
+    # The second conformation is in the database, the third too, but
+    # with another structure than now in the file of conformations
+    third = mydir / "0002" / "0002.py"
+    with open(third, "r") as inf:
+        content = inf.read()
+    with open(third, "w") as outf:
+        outf.write(content.replace("\n O ", "\n O 9.0 9.0 9.0 #", 1))
+    path = store_calcs(root, [ "0001", "0002" ])
+    # Without the files, nothing shows that they finished
+    out = run_calcs(root)
+    assert "3 conformations, 0 finished before, 3 to run" in out
+    # With the database they did, even without their directories
+    shutil.rmtree(mydir / "0001")
+    shutil.rmtree(mydir / "0002")
+    out = run_calcs(root, [ "-conf", "-db", path ])
+    assert "The calculation water/0002 in the database holds another structure than water_0002" in out
+    assert "3 conformations, 1 finished before (1 in the database), 1 to run, 1 directories with another structure" in out
+    assert series_names(series) == [ "0000" ]
+    assert not os.path.exists(mydir / "0001") and not os.path.exists(mydir / "0002")
+    # Another method or basis set is not in the database
+    run = subprocess.run([ sys.executable, script, "-dryrun", "-monomers", "sel.dat", "-method", "MP2",
+                           "-basis", "aug-cc-pvdz", "-conf", "-db", path ],
+                         cwd=root, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert "3 conformations, 0 finished before (0 in the database), 3 to run" in run.stdout
+
+def test_database_errors(root):
+    with open(root / "notadb.db", "w") as outf:
+        outf.write("not a database\n")
+    for flags in [ [ "-db", "notadb.db" ], [ "-db", "nosuch.db" ] ]:
+        run = subprocess.run([ sys.executable, script, "-dryrun", "-monomers", "sel.dat", "-method", "MP2",
+                               "-basis", "aug-cc-pvtz", "-conf" ] + flags,
+                             cwd=root, capture_output=True, text=True)
+        assert run.returncode != 0 and "Traceback" not in run.stderr
+        assert "Cannot use the database" in run.stderr
+    # Only with -conf
+    run = subprocess.run([ sys.executable, script, "-dryrun", "-monomers", "sel.dat", "-method", "MP2",
+                           "-basis", "aug-cc-pvtz", "-db", "notadb.db" ],
+                         cwd=root, capture_output=True, text=True)
+    assert run.returncode == 2 and "-db works with -conf only" in run.stderr

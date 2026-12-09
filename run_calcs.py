@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-import argparse, copy, os, glob, inspect, math, shutil, subprocess, sys
+import argparse, copy, os, glob, inspect, math, shutil, sqlite3, subprocess, sys
 import random as rnd
 from pathlib import Path
 # From ACT-utilities
@@ -365,9 +365,14 @@ def script_geometry(script:str)->list:
     '''The lines of the geometry in a job script of a monomer, or None.'''
     try:
         with open(script, "r") as inf:
-            lines = inf.read().splitlines()
+            return text_geometry(inf.read())
     except OSError:
         return None
+
+def text_geometry(text:str)->list:
+    '''The lines of the geometry in the text of a job script of a
+    monomer, or None.'''
+    lines = text.splitlines()
     start = 'geometry= """'
     if not start in lines:
         return None
@@ -434,6 +439,7 @@ class Psi4jobs:
         if self.confdir is not None:
             self.confdir = os.path.abspath(self.confdir)
         self.userfile_list = args.userfile_list
+        self.databases   = [ open_results_db(path) for path in (args.db or []) ]
         self.root        = os.getcwd()
         self.verbose     = args.verbose
         self.vdw0        = args.vdw0
@@ -1504,6 +1510,27 @@ while (table[ib][0]-table[ia][0]) > toler:
         # Back to where we started before this job
         os.chdir(curdir)
 
+    def stored_calcs(self, calctype:str, system:str)->dict:
+        '''The calculations of system in the results databases (-db), for
+        the current method and basis set, as a dictionary from the index
+        to the geometry lines of the stored input script (None if there
+        is no input script).'''
+        import results_db as rdb
+        basis  = self.basis + ("-fc" if self.frozen_core else "")
+        stored = {}
+        for path, con, dicts in self.databases:
+            try:
+                rows = con.execute("SELECT id, idx FROM calc WHERE method = ? AND basis = ? AND calctype = ? AND system = ?",
+                                   ( self.method, basis, calctype, system )).fetchall()
+                for calc_id, index in rows:
+                    if index in stored and stored[index] is not None:
+                        continue
+                    name, content = rdb.read_file(con, dicts, calc_id, "input")
+                    stored[index] = None if content is None else text_geometry(content.decode("utf-8", "replace"))
+            except (rdb.DBError, sqlite3.Error) as err:
+                sys.exit("Cannot read the calculations of %s from %s: %s" % ( system, path, str(err) ))
+        return stored
+
     def conformations(self, monomer:str)->list:
         '''The conformations of a monomer in the file monomer.sdf in the
         conformation directory, as (name, elements, coordinates) with the
@@ -1528,9 +1555,22 @@ while (table[ib][0]-table[ia][0]) > toler:
         todo      = []
         nfinished = 0
         nother    = 0
+        nstored   = 0
+        stored    = self.stored_calcs(self.scandir, monomer) if self.databases else {}
         for i in range(len(xyzs)):
             name = ("%04d" % i)
             confname, label1, xyz1 = xyzs[i]
+            if name in stored:
+                # In a results database: finished, even if the files on
+                # disk were removed, unless it is another structure
+                if stored[name] is not None and stored[name] != self.geometry_lines(charge, mult, label1, xyz1):
+                    print("The calculation %s/%s in the database holds another structure than %s, it is left alone" %
+                          ( monomer, name, confname ))
+                    nother += 1
+                else:
+                    nfinished += 1
+                    nstored   += 1
+                continue
             if os.path.isdir(name):
                 # Do not touch a calculation of another structure, for
                 # instance one made from an earlier set of conformations.
@@ -1548,8 +1588,11 @@ while (table[ib][0]-table[ia][0]) > toler:
             self.write_monomer_input(name, charge, mult, label1, xyz1)
             os.chdir("..")
             todo.append(name)
-        msg = ("%s: %d conformations, %d finished before, %d to run" %
-               ( monomer, len(xyzs), nfinished, len(todo) ))
+        indb = ""
+        if self.databases:
+            indb = " (%d in the database)" % nstored
+        msg = ("%s: %d conformations, %d finished before%s, %d to run" %
+               ( monomer, len(xyzs), nfinished, indb, len(todo) ))
         if nother > 0:
             msg += ", %d directories with another structure" % nother
         print(msg)
@@ -1672,6 +1715,18 @@ while (table[ib][0]-table[ia][0]) > toler:
             self.run_one_monomer(m, act_mols)
         os.chdir(self.root)
     
+def open_results_db(path:str)->tuple:
+    '''Open a results database of results_db.py to read, as ( path,
+    connection, dictionaries ). Stops with a message if that fails.'''
+    import results_db as rdb
+    try:
+        con = rdb.open_db(path, readonly=True)
+        # Wait while results_db.py add is writing to it
+        con.execute("PRAGMA busy_timeout = 600000")
+        return ( path, con, rdb.Dictionaries(con, rdb.Zstd()) )
+    except rdb.DBError as err:
+        sys.exit("Cannot use the database %s: %s" % ( path, str(err) ))
+
 def add_lot_args(parser):
     parser.add_argument("-method","--method", nargs="+", help="QM method(s), for instance MP2 or sapt2+. Required", type=str, default=None)
     parser.add_argument("-basis", "--basis", nargs="+", help="Basis set(s), for instance aug-cc-pvtz. Required", type=str, default=None)
@@ -1740,8 +1795,11 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-scratch", "--scratch_dir", help="Directory in which each job makes its own scratch directory, below psi4_act, named after the calculation and the Slurm job ID. Without this flag the first usable directory of the environment variables SLURM_TMPDIR, LOCAL_SCRATCH, SCRATCH, PDC_TMP, TMPDIR, TMP and TEMP is used. If there is none, the job runs in the directory of the calculation. Results are copied back after the job finishes, then the scratch directory is deleted.", type=str, default=None)
     submit = "sbatch"
     parser.add_argument("-submit", "--submit", help="Command to submit to batch system, default "+submit, type=str, default=submit)
+    parser.add_argument("-db", "--db", nargs="+", help="Results database(s) of results_db.py. With -conf a calculation that is in one of them, for the same method and basis set, has finished, also if its files were removed with results_db.py add -remove_files or its directory is gone. It is left alone if the input script in the database has another structure.", type=str, default=None)
     args = parser.parse_args()
     check_lot_args(parser, args)
+    if args.db and args.conformations is None:
+        parser.error("-db works with -conf only")
     if not 0 < args.memfrac <= 1:
         parser.error("-memfrac should be larger than 0 and at most 1")
     if args.memory < 0:
