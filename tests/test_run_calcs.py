@@ -600,7 +600,9 @@ def test_default_compounds(root):
     sys.path.insert(0, saptact)
     import run_calcs as rc
     assert rc.default_compounds() == os.path.join(actutils.actdata(), "COMPOUNDS")
-    if not os.path.isfile(os.path.join(rc.default_compounds(), "water.sdf")):
-        pytest.skip("This version of ACT-utilities has no structures of the compounds")
-    elem, coords = rc.get_compound(rc.default_compounds(), "water", { "O": { "mass": 16.0 }, "H": { "mass": 1.0 } })
-    assert sorted(elem) == [ "H", "H", "O" ]
+    # A file as in that directory
+    elem, coords = rc.get_compound(os.path.join(here, "compounds"), "water",
+                                   { "O": { "mass": 16.0 }, "H": { "mass": 1.0 } })
+    assert elem == [ "O", "H", "H" ]
+    com = [ sum([ { "O": 16.0, "H": 1.0 }[elem[i]]*coords[i][m] for i in range(3) ])/18.0 for m in range(3) ]
+    assert max([ abs(c) for c in com ]) < 1e-9
