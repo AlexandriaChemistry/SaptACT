@@ -130,9 +130,12 @@ A calculation in the database of another structure than the conformation with it
 and reported, as is a directory with another structure.
 
 Without -conf there is one calculation per compound, in directory *0000*, also with -opt and -esp. Running the
-script again does not repeat it if it has finished, if it is in a database given with -db, if its job is in
-the queue, or if it started and stopped (it has a log file or a file *slurm-\*.out*; delete the directory to
-run it again). A calculation of which the job never started is submitted again. A file with another structure
+script again does not repeat it if it has finished, if it is in a database given with -db, or if its job is
+in the queue. A calculation of which the job never started is submitted again. One that started and stopped
+without results (it has a log file or a file *slurm-\*.out*), for instance since it crashed, is run again at
+most twice (flag -retries); the files of each attempt are kept, e.g. as *0000.log.1* and *slurm-123.out.1*. If
+Slurm stopped it at the time limit, it is only run again with a larger -hours than before, and if it ran out of
+memory only with a larger -ncores. Otherwise it is left alone and reported; delete the directory to start over. A file with another structure
 in *xyz/monomers* gives a new calculation, in *0001* and so on. When the queue does not accept a job, for
 instance because you have as many jobs in the queue as allowed, the script submits no more jobs in that run,
 but it still writes the job scripts. So you can give a selection of more compounds than the queue takes, and
