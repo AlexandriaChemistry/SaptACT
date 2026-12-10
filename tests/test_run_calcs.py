@@ -457,17 +457,18 @@ def test_single_monomer_not_again(root):
     out = run_single(root, [ monomer ])
     assert "job %s-monomer-opt-water is in the queue already" % lot in out
     assert len(submitted(root)) == 1
-    # Started and stopped: left alone
+    # Started and stopped: run again
     fake_queue(root)
     with open(mydir / "0000" / "slurm-1.out", "w") as outf:
         outf.write("Killed\n")
     out = run_single(root, [ monomer ])
-    assert "started and did not finish" in out and len(submitted(root)) == 1
+    assert "stopped without results, its files are kept as attempt 1" in out and len(submitted(root)) == 2
+    assert os.path.isfile(mydir / "0000" / "slurm-1.out.1")
     # Finished
     with open(mydir / "0000" / "0000-output.xyz", "w") as outf:
         outf.write("    3\n-76.0\n")
     out = run_single(root, [ monomer ])
-    assert "water: finished before in 0000" in out and len(submitted(root)) == 1
+    assert "water: finished before in 0000" in out and len(submitted(root)) == 2
     assert sorted(os.listdir(mydir)) == [ "0000" ]
     # Another structure goes in a new directory
     with open(mydir / "0000" / "0000.py", "r") as inf:
@@ -475,7 +476,59 @@ def test_single_monomer_not_again(root):
     with open(mydir / "0000" / "0000.py", "w") as outf:
         outf.write(content.replace("\n O ", "\n O 9.0 9.0 9.0 #", 1))
     out = run_single(root, [ monomer ])
-    assert "water: submitted 0001" in out and len(submitted(root)) == 2
+    assert "water: submitted 0001" in out and len(submitted(root)) == 3
+
+def stop_job(calcdir, number:int, message:str):
+    # The files of a job that stopped without results
+    with open(calcdir / "0000.log", "w") as outf:
+        outf.write("Psi4 started\n")
+    with open(calcdir / ("slurm-%d.out" % number), "w") as outf:
+        outf.write(message)
+
+def test_single_monomer_retries(root):
+    fake_queue(root)
+    calcdir = root / lot / "monomer-opt" / monomer / "0000"
+    run_single(root, [ monomer ])
+    for attempt in [ 1, 2 ]:
+        stop_job(calcdir, attempt, "Segmentation fault\n")
+        out = run_single(root, [ monomer ])
+        assert "kept as attempt %d and it is run again" % attempt in out
+        assert len(submitted(root)) == attempt + 1
+        assert os.path.isfile(calcdir / ("0000.log.%d" % attempt))
+        assert os.path.isfile(calcdir / ("slurm-%d.out.%d" % ( attempt, attempt )))
+        assert not os.path.exists(calcdir / "0000.log")
+    # The third time it is left alone
+    stop_job(calcdir, 3, "Segmentation fault\n")
+    out = run_single(root, [ monomer ])
+    assert "stopped without results, 3 times" in out and len(submitted(root)) == 3
+    assert os.path.isfile(calcdir / "0000.log")
+    # Unless more retries are allowed
+    out = run_single(root, [ monomer, ], [ "-opt", "-retries", "3" ])
+    assert "kept as attempt 3" in out and len(submitted(root)) == 4
+
+def test_single_monomer_time_limit(root):
+    fake_queue(root)
+    calcdir = root / lot / "monomer-opt" / monomer / "0000"
+    run_single(root, [ monomer ], [ "-opt", "-hours", "24" ])
+    stop_job(calcdir, 1, "slurmstepd: error: *** JOB 1 ON n1 CANCELLED AT 2026-12-10T10:00:00 DUE TO TIME LIMIT ***\n")
+    out = run_single(root, [ monomer ], [ "-opt", "-hours", "24" ])
+    assert "stopped at the time limit of 24 hours, give -hours more than 24" in out
+    assert len(submitted(root)) == 1 and os.path.isfile(calcdir / "0000.log")
+    out = run_single(root, [ monomer ], [ "-opt", "-hours", "48" ])
+    assert "stopped at the time limit, its files are kept as attempt 1" in out
+    assert len(submitted(root)) == 2
+    with open(calcdir / "0000.py", "r") as inf:
+        assert "#SBATCH -t 48:00:00\n" in inf.read()
+
+def test_single_monomer_out_of_memory(root):
+    fake_queue(root)
+    calcdir = root / lot / "monomer-opt" / monomer / "0000"
+    run_single(root, [ monomer ], [ "-opt", "-ncores", "4" ])
+    stop_job(calcdir, 1, "slurmstepd: error: Detected 1 oom_kill event in StepId=1.batch.\n")
+    out = run_single(root, [ monomer ], [ "-opt", "-ncores", "4" ])
+    assert "ran out of memory with 4 cores, give -ncores more than 4" in out and len(submitted(root)) == 1
+    out = run_single(root, [ monomer ], [ "-opt", "-ncores", "8" ])
+    assert "stopped out of memory, its files are kept as attempt 1" in out and len(submitted(root)) == 2
 
 def test_single_monomer_queue_full(root):
     # The queue takes no more jobs: the first is tried, the second not

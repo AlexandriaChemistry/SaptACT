@@ -368,6 +368,70 @@ def calculation_started(calcdir:str, name:str)->bool:
         return True
     return len(glob.glob(os.path.join(calcdir, "slurm-*.out"))) > 0
 
+def attempt_files(calcdir:str, name:str)->list:
+    '''The files of an attempt to run calculation name in calcdir: the
+    log file and the output files of Slurm and of the job.'''
+    files = [ os.path.join(calcdir, name + ending) for ending in [ ".log", ".log.gz", ".out" ] ]
+    files += glob.glob(os.path.join(calcdir, "slurm-*.out"))
+    return [ f for f in files if os.path.isfile(f) and not os.path.islink(f) ]
+
+def previous_attempts(calcdir:str, name:str)->int:
+    '''The number of earlier attempts to run calculation name in
+    calcdir, of which the files were renamed by keep_attempt.'''
+    count = 0
+    for path in glob.glob(os.path.join(calcdir, "*.*")):
+        base, ending = os.path.splitext(os.path.basename(path))
+        if (ending[1:].isdigit() and
+            ( base in [ name + ".log", name + ".log.gz", name + ".out" ] or
+              ( base.startswith("slurm-") and base.endswith(".out") ) )):
+            count = max(count, int(ending[1:]))
+    return count
+
+def keep_attempt(calcdir:str, name:str)->int:
+    '''Rename the files of the last attempt to run calculation name in
+    calcdir by adding the number of the attempt. Returns that number.'''
+    number = previous_attempts(calcdir, name) + 1
+    for path in attempt_files(calcdir, name):
+        os.rename(path, "%s.%d" % ( path, number ))
+    return number
+
+def stop_reason(calcdir:str)->str:
+    '''Why the job in calcdir stopped according to Slurm: "time" for
+    the time limit, "memory" if it ran out of memory, or None.'''
+    for path in glob.glob(os.path.join(calcdir, "slurm-*.out")):
+        try:
+            with open(path, "r", errors="replace") as inf:
+                text = inf.read()
+        except OSError:
+            continue
+        if "DUE TO TIME LIMIT" in text:
+            return "time"
+        lower = text.lower()
+        if "out of memory" in lower or "out_of_memory" in lower or "oom-kill" in lower or "oom_kill" in lower:
+            return "memory"
+    return None
+
+def script_sbatch(script:str, option:str):
+    '''The value of an #SBATCH option, e.g. -t, in a job script, or
+    None.'''
+    try:
+        with open(script, "r") as inf:
+            for line in inf:
+                words = line.split()
+                if len(words) >= 3 and words[0] == "#SBATCH" and words[1] == option:
+                    return words[2]
+    except OSError:
+        pass
+    return None
+
+def script_hours(script:str):
+    '''The time limit in hours in a job script, or None.'''
+    value = script_sbatch(script, "-t")
+    try:
+        return int(value.split(":")[0])
+    except (AttributeError, ValueError):
+        return None
+
 def index_dirs()->list:
     '''The directories 0000, 0001 and so on in the current directory.'''
     return sorted([ d for d in os.listdir(".") if len(d) == 4 and d.isdigit() and
@@ -455,6 +519,7 @@ class Psi4jobs:
         # Whether the queue refused a job in this run, and the names of
         # the jobs of the user in the queue
         self.refused     = False
+        self.retries     = args.retries
         self.queued      = None
         self.root        = os.getcwd()
         self.verbose     = args.verbose
@@ -1539,10 +1604,10 @@ while (table[ib][0]-table[ia][0]) > toler:
         (the one of the monomer). A calculation of the same structure
         that is there already is not done again when it has finished,
         when it is in a results database (-db), when its job is in the
-        queue, or when it started and did not finish (delete its
-        directory to run it again). If its job never started, for
-        instance since the queue did not accept it, it is submitted
-        again. Otherwise the calculation goes in a new directory.'''
+        queue, or when it started and did not finish and may not be run
+        again (see may_retry). If its job never started, for instance
+        since the queue did not accept it, it is submitted again.
+        Otherwise the calculation goes in a new directory.'''
         geometry = self.geometry_lines(charge, mult, label1, xyz1)
         stored   = {}
         if self.databases:
@@ -1569,9 +1634,8 @@ while (table[ib][0]-table[ia][0]) > toler:
                 print("%s: finished before in %s" % ( monomer, name ))
             elif self.in_queue(jobname):
                 print("%s: job %s is in the queue already" % ( monomer, jobname ))
-            elif calculation_started(name, name):
-                print("%s: the calculation in %s started and did not finish, delete the directory to run it again" %
-                      ( monomer, name ))
+            elif calculation_started(name, name) and not self.may_retry(monomer, name):
+                pass
             else:
                 os.chdir(name)
                 # Write it again, the flags may have changed
@@ -1590,6 +1654,40 @@ while (table[ib][0]-table[ia][0]) > toler:
         if self.run_one_job(myjob) and not self.dryrun:
             print("%s: submitted %s" % ( monomer, my_idir ))
         os.chdir("..")
+
+    def may_retry(self, monomer:str, name:str)->bool:
+        '''Whether to run again the calculation in directory name, of
+        which the job started and stopped without results. That is done
+        at most -retries times, and after the time limit only with more
+        -hours, after running out of memory only with more -ncores. The
+        files of the attempt are renamed first, e.g. to name.log.1.'''
+        script   = os.path.join(name, name + ".py")
+        reason   = stop_reason(name)
+        attempts = previous_attempts(name, name) + 1
+        what     = { "time": "at the time limit", "memory": "out of memory" }.get(reason, "without results")
+        if attempts > self.retries:
+            print("%s: the calculation in %s stopped %s, %d times; check its files, and delete the directory to run it again" %
+                  ( monomer, name, what, attempts ))
+            return False
+        if reason == "time":
+            hours = script_hours(script)
+            if hours is not None and self.hours <= hours:
+                print("%s: the calculation in %s stopped at the time limit of %d hours, give -hours more than %d to run it again" %
+                      ( monomer, name, hours, hours ))
+                return False
+        if reason == "memory":
+            try:
+                ncores = int(script_sbatch(script, "-c"))
+            except (TypeError, ValueError):
+                ncores = None
+            if ncores is not None and self.ncores <= ncores:
+                print("%s: the calculation in %s ran out of memory with %d cores, give -ncores more than %d to run it again" %
+                      ( monomer, name, ncores, ncores ))
+                return False
+        number = keep_attempt(name, name)
+        print("%s: the calculation in %s stopped %s, its files are kept as attempt %d and it is run again" %
+              ( monomer, name, what, number ))
+        return True
 
     def monomer_jobname(self, monomer:str)->str:
         '''The name in the queue of the job of a monomer.'''
@@ -1877,6 +1975,7 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     memfrac = 0.8
     parser.add_argument("-memfrac", "--memfrac", help="Fraction of the memory the job may use that Psi4 gets, the rest is a margin since Psi4 uses more than it is told. Default "+str(memfrac), type=float, default=memfrac)
     hours = 24
+    parser.add_argument("-retries", "--retries", help="With -monomers and without -conf: how many times to run a calculation again that started and stopped without results. The files of each attempt are kept, e.g. as 0000.log.1. A calculation that stopped at the time limit is only run again with more -hours, one that ran out of memory only with more -ncores. Default 2", type=int, default=2)
     parser.add_argument("-hours", "--hours", help="Amount of hours to queue for, default "+str(hours), type=int, default=hours)
     parser.add_argument("-dryrun", "--dryrun", help="Write scripts but do not perform the runs", action="store_true")
     parser.add_argument("-force" , "--force", help="Run optimization even though it may have been done before", action="store_true")
@@ -1886,6 +1985,8 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-db", "--db", nargs="+", help="Results database(s) of results_db.py. With -monomers a calculation that is in one of them, for the same method and basis set, has finished, also if its files were removed with results_db.py add -remove_files or its directory is gone. With -conf it is left alone if the input script in the database has another structure.", type=str, default=None)
     args = parser.parse_args()
     check_lot_args(parser, args)
+    if args.retries < 0:
+        parser.error("-retries must be zero or more")
     if args.db and args.monomers is None:
         parser.error("-db works with -monomers only")
     if not 0 < args.memfrac <= 1:
