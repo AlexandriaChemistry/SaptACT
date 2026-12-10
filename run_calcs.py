@@ -123,31 +123,31 @@ def get_monomer_selection(selection:str, act_mols:Molecules)->list:
             print("%s missing from the alexandria.json file" % ( mon1 ))
     return monomers
 
-def get_xyz(basename:str, resetCOM:bool, atomprops:dict):
-    if basename.endswith("xyz") and os.path.exists(basename):
-        xyz = basename
-    else:
-        xyz = (f"{psi4ACT}/xyz/monomers/{basename}.xyz")
-    if not os.path.exists(xyz):
-        print("Cannot find %s, I am in %s" % (xyz, os.getcwd()))
+def default_compounds()->str:
+    '''The directory COMPOUNDS of ACT-utilities, with the structures of
+    the compounds in alexandria.json.'''
+    try:
+        from actutils import actdata
+    except ImportError as err:
+        sys.exit("The structures of the compounds are in ACT-utilities, but its Python modules cannot be used (%s)" % str(err))
+    return os.path.join(actdata(), "COMPOUNDS")
+
+def get_compound(compounds:str, name:str, atomprops:dict):
+    '''The elements and coordinates of compound name, from the file
+    name.sdf in the directory compounds, with the center of mass at
+    the origin. Returns None, None if there is no such file.'''
+    sdf = os.path.join(compounds, name + ".sdf")
+    if not os.path.isfile(sdf):
+        print("Cannot find the structure of %s: there is no file %s" % ( name, sdf ))
         return None, None
-    with open(xyz, "r") as inf:
-        lines  = inf.readlines()
-        if len(lines) == 0:
-            print("Empty file %s" % xyz)
-            return None, None
-        natom  = int(lines[0])
-        elem   = []
-        coords = []
-        for i in range(natom):
-            www = lines[i+2].strip().split()
-            elem.append(www[0])
-            coords.append([ float(www[1]), float(www[2]), float(www[3]) ])
-        if resetCOM:
-            reset_com(elem, coords, atomprops)
-        return elem, coords
-    sys.exit("Cannot interpret %s" % xyz)
-    return None, None
+    structures = read_sdf_structures(sdf)
+    if len(structures) == 0:
+        print("Empty file %s" % sdf)
+        return None, None
+    # The first structure, if there are more
+    title, elem, coords = structures[0]
+    reset_com(elem, coords, atomprops)
+    return elem, coords
 
 def reset_com(elem:list, coords:list, atomprops:dict):
     '''Put the center of mass of the atoms at the origin.'''
@@ -512,6 +512,7 @@ class Psi4jobs:
         self.fixed_geometry = args.fixed_geometry
         self.frequency   = args.frequency
         self.confdir     = args.conformations
+        self.compounds   = None if args.compounds is None else os.path.abspath(args.compounds)
         if self.confdir is not None:
             self.confdir = os.path.abspath(self.confdir)
         self.userfile_list = args.userfile_list
@@ -529,6 +530,15 @@ class Psi4jobs:
         self.vdw_radii_set     = args.vdw_radii_set
         self.point_density      = args.point_density
         self.min_point_distance = args.min_point_distance
+
+    def compounds_dir(self)->str:
+        '''The directory with the structures of the compounds, by default
+        COMPOUNDS of ACT-utilities. Stops if it is not there.'''
+        if self.compounds is None:
+            self.compounds = default_compounds()
+        if not os.path.isdir(self.compounds):
+            sys.exit("No directory %s with the structures of the compounds" % self.compounds)
+        return self.compounds
 
     def set_method(self, method):
         self.method = method
@@ -1435,8 +1445,8 @@ while (table[ib][0]-table[ia][0]) > toler:
                 print("Cannot find monomer information for %s or %s" % (dimer["mon1"], dimer["mon2"])) 
                 return
         else:
-            label1, xyz1 = get_xyz(dimer["mon1"], True, elements.atomprops)
-            label2, xyz2 = get_xyz(dimer["mon2"], True, elements.atomprops)
+            label1, xyz1 = get_compound(self.compounds_dir(), dimer["mon1"], elements.atomprops)
+            label2, xyz2 = get_compound(self.compounds_dir(), dimer["mon2"], elements.atomprops)
         if not xyz1 or not label1 or 0 == len(xyz1) or len(label1) != len(xyz1):
             print("Could not find coordinates for %s" % ( dimer["mon1"] ))
             return
@@ -1588,8 +1598,8 @@ while (table[ib][0]-table[ia][0]) > toler:
         os.makedirs(monomer, exist_ok=True)
         os.chdir(monomer)
         if self.confdir is None:
-            # One calculation of the structure in xyz/monomers
-            label1, xyz1 = get_xyz(monomer, True, elements.atomprops)
+            # One calculation of the structure in the compounds directory
+            label1, xyz1 = get_compound(self.compounds_dir(), monomer, elements.atomprops)
             if label1 and len(label1) > 0:
                 self.run_single_monomer(monomer, charge, mult, label1, xyz1)
             else:
@@ -1958,7 +1968,7 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-min_point_distance", "--min_point_distance", help="Global minimum separation in Angstrom used to thin surviving ESP shell points. Default "+str(DEFAULT_MIN_POINT_DISTANCE), type=float, default=DEFAULT_MIN_POINT_DISTANCE)
     parser.add_argument("-freq", "--frequency", help="Compute frequencies. This will also optimize the geometry, only for monomers", action="store_true")
     confdir = os.path.join("conf", "monomer")
-    parser.add_argument("-conf", "--conformations", help="Compute the conformations of each monomer in the file compound.sdf in this directory, as written by generate_conformations.py, instead of the structure in xyz/monomers. Without a directory "+confdir+" is used. A single job per monomer, the script compound-series.py, runs the calculations one after the other. Calling this script again with the same flags continues a series that was stopped, for instance by the time limit (-hours is for the whole series): finished calculations are skipped, the series is not submitted again while its job is in the queue.", nargs="?", const=confdir, default=None, type=str)
+    parser.add_argument("-conf", "--conformations", help="Compute the conformations of each monomer in the file compound.sdf in this directory, as written by generate_conformations.py, instead of the structure in the directory of -compounds. Without a directory "+confdir+" is used. A single job per monomer, the script compound-series.py, runs the calculations one after the other. Calling this script again with the same flags continues a series that was stopped, for instance by the time limit (-hours is for the whole series): finished calculations are skipped, the series is not submitted again while its job is in the queue.", nargs="?", const=confdir, default=None, type=str)
     ndist   = 1
     parser.add_argument("-ndist", "--ndist", help="Number of dimer distances to compute, see helptext. Default "+str(ndist), type=int, default=ndist)
     mindist = 2.5
@@ -1975,6 +1985,7 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     memfrac = 0.8
     parser.add_argument("-memfrac", "--memfrac", help="Fraction of the memory the job may use that Psi4 gets, the rest is a margin since Psi4 uses more than it is told. Default "+str(memfrac), type=float, default=memfrac)
     hours = 24
+    parser.add_argument("-compounds", "--compounds", help="Directory with the structures of the compounds, sdf files with the names in alexandria.json, for monomers without -conf and for dimers with random orientations. Default the directory COMPOUNDS of ACT-utilities", type=str, default=None)
     parser.add_argument("-retries", "--retries", help="With -monomers and without -conf: how many times to run a calculation again that started and stopped without results. The files of each attempt are kept, e.g. as 0000.log.1. A calculation that stopped at the time limit is only run again with more -hours, one that ran out of memory only with more -ncores. Default 2", type=int, default=2)
     parser.add_argument("-hours", "--hours", help="Amount of hours to queue for, default "+str(hours), type=int, default=hours)
     parser.add_argument("-dryrun", "--dryrun", help="Write scripts but do not perform the runs", action="store_true")

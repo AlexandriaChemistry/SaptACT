@@ -12,8 +12,8 @@ The scripts use the Python modules and the compound database (*alexandria.json*)
 conda install -c alexandriachemistry -c conda-forge act-utilities
 ```
 The charge and multiplicity of the compounds are taken from that database, therefore the names of
-the compounds in your selection file have to be present in it. The script that generates
-conformations takes the structures of the compounds from ACT-utilities as well, for which
+the compounds in your selection file have to be present in it. The scripts that generate
+conformations and run the calculations take the structures of the compounds from ACT-utilities as well, for which
 you need a version that has them (a directory *COMPOUNDS* next to *alexandria.json*). Keep
 ACT-utilities up to date to get the latest compounds and structures.
 
@@ -82,8 +82,8 @@ cytosine#cytosine
 cytosine#water
 water#water
 ```
-and so on. You also need to make sure that either the monomers are in the xyz/monomers directory
-(in correct xyz format). 
+and so on. The structures of the monomers are taken from the sdf files in the directory *COMPOUNDS* of
+ACT-utilities, named like the compounds in *alexandria.json*; give another directory with -compounds.
 
 Then, you can run the script
 ```
@@ -103,7 +103,8 @@ The selection file remains the same, but you have to use a slightly different co
 ./run_calcs.py -v -ncore 32 -hours 48 -method sapt2+ -basis aug-cc-pvdz -dimers sample.dat -user 
 ```
 
-For monomers the script computes the structure in xyz/monomers, or, with -conf, all conformations
+For monomers the script computes the structure in *COMPOUNDS* of ACT-utilities (or the directory given
+with -compounds), or, with -conf, all conformations
 in *conf/monomer/compound.sdf* written by *generate_conformations.py* (see above):
 ```
 ./run_calcs.py -monomers monomers.dat -method MP2 -basis aug-cc-pvtz -conf -hours 72
@@ -136,7 +137,7 @@ without results (it has a log file or a file *slurm-\*.out*), for instance since
 most twice (flag -retries); the files of each attempt are kept, e.g. as *0000.log.1* and *slurm-123.out.1*. If
 Slurm stopped it at the time limit, it is only run again with a larger -hours than before, and if it ran out of
 memory only with a larger -ncores. Otherwise it is left alone and reported; delete the directory to start over. A file with another structure
-in *xyz/monomers* gives a new calculation, in *0001* and so on. When the queue does not accept a job, for
+in *COMPOUNDS* gives a new calculation, in *0001* and so on. When the queue does not accept a job, for
 instance because you have as many jobs in the queue as allowed, the script submits no more jobs in that run,
 but it still writes the job scripts. So you can give a selection of more compounds than the queue takes, and
 run the same command again later until all calculations have been done:

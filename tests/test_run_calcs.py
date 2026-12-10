@@ -424,14 +424,17 @@ def submitted(root)->list:
     with open(path, "r") as inf:
         return [ os.path.relpath(line.strip(), root) for line in inf ]
 
-def run_single(root, monomers:list, flags:list=[ "-opt" ]):
+def run_single(root, monomers:list, flags:list=[ "-opt" ], structures:bool=True):
     '''Run run_calcs.py for monomers without -conf, with the fake queue
-    and the structures in root/xyz/monomers.'''
-    xyzdir = root / "xyz" / "monomers"
-    os.makedirs(xyzdir, exist_ok=True)
+    and, if structures is set, their structures in root/compounds.'''
+    compounds = root / "compounds"
+    os.makedirs(compounds, exist_ok=True)
     for mon in monomers:
-        with open(xyzdir / (mon + ".xyz"), "w") as outf:
-            outf.write("3\n%s\nO 0.0 0.0 0.117\nH 0.0 0.763 -0.468\nH 0.0 -0.763 -0.468\n" % mon)
+        if structures:
+            with open(compounds / (mon + ".sdf"), "w") as outf:
+                outf.write(water_sdf(mon, 0.0))
+    if not "-compounds" in flags:
+        flags = flags + [ "-compounds", "compounds" ]
     with open(root / "single.dat", "w") as outf:
         for mon in monomers:
             outf.write(mon + "\n")
@@ -572,3 +575,30 @@ def test_single_monomer_in_database(root):
     os.makedirs(mydir / "0000")
     out = run_single(root, [ monomer ], [])
     assert "directory 0000 has no input script" in out and "water: submitted 0001" in out
+
+def test_single_monomer_structure(root):
+    # The structure comes from the sdf file, with the center of mass at
+    # the origin
+    fake_queue(root)
+    run_single(root, [ monomer ])
+    script = root / lot / "monomer-opt" / monomer / "0000" / "0000.py"
+    sys.path.insert(0, saptact)
+    import run_calcs as rc
+    geometry = rc.script_geometry(str(script))
+    assert [ line.split()[0] for line in geometry[1:] ] == [ "O", "H", "H" ]
+    zcom = (15.999*float(geometry[1].split()[3]) + 2*1.008*float(geometry[2].split()[3]))/18.015
+    assert abs(zcom) < 1e-3
+    # A compound without a file is reported
+    os.remove(root / "compounds" / (monomer + ".sdf"))
+    out = run_single(root, [ monomer ], [ "-esp" ], structures=False)
+    assert "Cannot find the structure of water: there is no file" in out
+    assert not os.path.exists(root / lot / "monomer-esp" / monomer / "0000")
+
+def test_default_compounds(root):
+    # By default the structures are those of ACT-utilities
+    actutils = pytest.importorskip("actutils")
+    sys.path.insert(0, saptact)
+    import run_calcs as rc
+    assert rc.default_compounds() == os.path.join(actutils.actdata(), "COMPOUNDS")
+    elem, coords = rc.get_compound(rc.default_compounds(), "water", { "O": { "mass": 16.0 }, "H": { "mass": 1.0 } })
+    assert sorted(elem) == [ "H", "H", "O" ]
