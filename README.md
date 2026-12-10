@@ -129,6 +129,18 @@ their files were removed or their directory is gone, so these two commands can b
 A calculation in the database of another structure than the conformation with its number is left alone
 and reported, as is a directory with another structure.
 
+Without -conf there is one calculation per compound, in directory *0000*, also with -opt and -esp. Running the
+script again does not repeat it if it has finished, if it is in a database given with -db, if its job is in
+the queue, or if it started and stopped (it has a log file or a file *slurm-\*.out*; delete the directory to
+run it again). A calculation of which the job never started is submitted again. A file with another structure
+in *xyz/monomers* gives a new calculation, in *0001* and so on. When the queue does not accept a job, for
+instance because you have as many jobs in the queue as allowed, the script submits no more jobs in that run,
+but it still writes the job scripts. So you can give a selection of more compounds than the queue takes, and
+run the same command again later until all calculations have been done:
+```
+./run_calcs.py -monomers monomers.dat -method HF -basis aug-cc-pvtz -esp
+```
+
 The memory for Psi4 is determined by each job when it starts: 80% (flag -memfrac) of the lowest of
 the memory limit of its control group, which is what Slurm enforces, the memory Slurm gave the job
 and the memory available on the machine. The job prints the amount. On a shared partition, such as
@@ -187,7 +199,7 @@ Two more flags of this command change what is there, in the database or on disk:
   interrupted, the systems that were done stay in the database and only the last one has to be added again.
   Other files, like
   *results.json*, and the directories stay. Without the output file only *run_calcs.py -conf -db* with this
-  database sees that a calculation has finished; *run_calcs.py -conf* without it runs the calculation again.
+  database sees that a calculation has finished; *run_calcs.py -monomers* without it runs the calculation again.
   Calculations added before the output files were stored get them with -update.
 
 To see what is in a database:

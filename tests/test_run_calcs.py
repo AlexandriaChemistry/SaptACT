@@ -388,8 +388,134 @@ def test_database_errors(root):
                              cwd=root, capture_output=True, text=True)
         assert run.returncode != 0 and "Traceback" not in run.stderr
         assert "Cannot use the database" in run.stderr
-    # Only with -conf
-    run = subprocess.run([ sys.executable, script, "-dryrun", "-monomers", "sel.dat", "-method", "MP2",
+    # Only with -monomers
+    run = subprocess.run([ sys.executable, script, "-dryrun", "-dimers", "sel.dat", "-method", "MP2",
                            "-basis", "aug-cc-pvtz", "-db", "notadb.db" ],
                          cwd=root, capture_output=True, text=True)
-    assert run.returncode == 2 and "-db works with -conf only" in run.stderr
+    assert run.returncode == 2 and "-db works with -monomers only" in run.stderr
+
+# ----------------------------------------------------------------------
+# One calculation per monomer, without -conf
+# ----------------------------------------------------------------------
+
+def fake_queue(root, accept:bool=True, queued:list=[]):
+    '''Commands sbatch and squeue in root/bin. sbatch writes the
+    scripts it gets to root/submitted and fails unless accept is set,
+    squeue lists the names in queued.'''
+    bindir = root / "bin"
+    os.makedirs(bindir, exist_ok=True)
+    with open(bindir / "sbatch", "w") as outf:
+        outf.write("#!/bin/sh\necho \"$PWD/$1\" >> %s\n" % ( root / "submitted" ))
+        outf.write("exit %d\n" % ( 0 if accept else 1 ))
+    with open(bindir / "squeue", "w") as outf:
+        outf.write("#!/bin/sh\n")
+        for name in queued:
+            outf.write("echo %s\n" % name)
+    # The script only looks whether Psi4 is there
+    with open(bindir / "psi4", "w") as outf:
+        outf.write("#!/bin/sh\nexit 1\n")
+    for name in [ "sbatch", "squeue", "psi4" ]:
+        os.chmod(bindir / name, 0o755)
+
+def submitted(root)->list:
+    path = root / "submitted"
+    if not os.path.exists(path):
+        return []
+    with open(path, "r") as inf:
+        return [ os.path.relpath(line.strip(), root) for line in inf ]
+
+def run_single(root, monomers:list, flags:list=[ "-opt" ]):
+    '''Run run_calcs.py for monomers without -conf, with the fake queue
+    and the structures in root/xyz/monomers.'''
+    xyzdir = root / "xyz" / "monomers"
+    os.makedirs(xyzdir, exist_ok=True)
+    for mon in monomers:
+        with open(xyzdir / (mon + ".xyz"), "w") as outf:
+            outf.write("3\n%s\nO 0.0 0.0 0.117\nH 0.0 0.763 -0.468\nH 0.0 -0.763 -0.468\n" % mon)
+    with open(root / "single.dat", "w") as outf:
+        for mon in monomers:
+            outf.write(mon + "\n")
+    env = dict(os.environ)
+    env["PATH"] = str(root / "bin") + os.pathsep + env["PATH"]
+    env["USER"] = "someone"
+    run = subprocess.run([ sys.executable, script, "-monomers", "single.dat", "-submit", "sbatch",
+                           "-method", "MP2", "-basis", "aug-cc-pvtz" ] + flags,
+                         cwd=root, capture_output=True, text=True, env=env)
+    assert run.returncode == 0, run.stderr
+    return run.stdout
+
+def test_single_monomer_not_again(root):
+    fake_queue(root)
+    mydir = root / lot / "monomer-opt" / monomer
+    out   = run_single(root, [ monomer ])
+    assert "water: submitted 0000" in out
+    assert submitted(root) == [ os.path.join(lot, "monomer-opt", monomer, "0000", "0000.py") ]
+    with open(mydir / "0000" / "0000.py", "r") as inf:
+        assert "#SBATCH -J %s-monomer-opt-water\n" % lot in inf.read()
+    # In the queue: nothing happens
+    fake_queue(root, queued=[ "%s-monomer-opt-water" % lot ])
+    out = run_single(root, [ monomer ])
+    assert "job %s-monomer-opt-water is in the queue already" % lot in out
+    assert len(submitted(root)) == 1
+    # Started and stopped: left alone
+    fake_queue(root)
+    with open(mydir / "0000" / "slurm-1.out", "w") as outf:
+        outf.write("Killed\n")
+    out = run_single(root, [ monomer ])
+    assert "started and did not finish" in out and len(submitted(root)) == 1
+    # Finished
+    with open(mydir / "0000" / "0000-output.xyz", "w") as outf:
+        outf.write("    3\n-76.0\n")
+    out = run_single(root, [ monomer ])
+    assert "water: finished before in 0000" in out and len(submitted(root)) == 1
+    assert sorted(os.listdir(mydir)) == [ "0000" ]
+    # Another structure goes in a new directory
+    with open(mydir / "0000" / "0000.py", "r") as inf:
+        content = inf.read()
+    with open(mydir / "0000" / "0000.py", "w") as outf:
+        outf.write(content.replace("\n O ", "\n O 9.0 9.0 9.0 #", 1))
+    out = run_single(root, [ monomer ])
+    assert "water: submitted 0001" in out and len(submitted(root)) == 2
+
+def test_single_monomer_queue_full(root):
+    # The queue takes no more jobs: the first is tried, the second not
+    fake_queue(root, accept=False)
+    monomers = [ monomer, "methanol" ]
+    out = run_single(root, monomers, [ "-esp" ])
+    assert "did not accept" in out and "no more jobs are submitted" in out
+    assert len(submitted(root)) == 1
+    for mon in monomers:
+        assert os.path.isfile(root / lot / "monomer-esp" / mon / "0000" / "0000.py")
+    # Later the jobs that never started are submitted, in the same place
+    os.remove(root / "submitted")
+    fake_queue(root)
+    out = run_single(root, monomers, [ "-esp" ])
+    assert submitted(root) == [ os.path.join(lot, "monomer-esp", mon, "0000", "0000.py") for mon in monomers ]
+    assert "submitted 0000 again" in out
+    # An ESP calculation has finished when its .out has the energy
+    with open(root / lot / "monomer-esp" / monomer / "0000" / "0000.out", "w") as outf:
+        outf.write("    3\nEnergy -76.0\n")
+    os.remove(root / "submitted")
+    out = run_single(root, monomers, [ "-esp" ])
+    assert "water: finished before in 0000" in out
+    assert submitted(root) == [ os.path.join(lot, "monomer-esp", "methanol", "0000", "0000.py") ]
+    for mon in monomers:
+        assert sorted(os.listdir(root / lot / "monomer-esp" / mon)) == [ "0000" ]
+
+def test_single_monomer_in_database(root):
+    fake_queue(root)
+    mydir = root / lot / "monomer-sp" / monomer
+    run_single(root, [ monomer ], [])
+    path = store_calcs(root, [ "0000" ])
+    out  = run_single(root, [ monomer ], [ "-db", path ])
+    assert "water: finished before, 0000 is in the database" in out
+    assert len(submitted(root)) == 1
+    # The directory is gone too
+    shutil.rmtree(mydir / "0000")
+    out = run_single(root, [ monomer ], [ "-db", path ])
+    assert "is in the database" in out and len(submitted(root)) == 1
+    assert not os.path.exists(mydir / "0000")
+    # Without the database it cannot be known
+    os.makedirs(mydir / "0000")
+    out = run_single(root, [ monomer ], [])
+    assert "directory 0000 has no input script" in out and "water: submitted 0001" in out
