@@ -361,6 +361,18 @@ def conformation_finished(confdir:str, name:str, optimize:bool)->bool:
                 return True
     return False
 
+def calculation_started(calcdir:str, name:str)->bool:
+    '''Whether the job of calculation name in directory calcdir has
+    started: there is a log file, or an output file of Slurm.'''
+    if os.path.exists(os.path.join(calcdir, name + ".log")) or os.path.exists(os.path.join(calcdir, name + ".log.gz")):
+        return True
+    return len(glob.glob(os.path.join(calcdir, "slurm-*.out"))) > 0
+
+def index_dirs()->list:
+    '''The directories 0000, 0001 and so on in the current directory.'''
+    return sorted([ d for d in os.listdir(".") if len(d) == 4 and d.isdigit() and
+                    os.path.isdir(d) and not os.path.islink(d) ])
+
 def script_geometry(script:str)->list:
     '''The lines of the geometry in a job script of a monomer, or None.'''
     try:
@@ -440,6 +452,10 @@ class Psi4jobs:
             self.confdir = os.path.abspath(self.confdir)
         self.userfile_list = args.userfile_list
         self.databases   = [ open_results_db(path) for path in (args.db or []) ]
+        # Whether the queue refused a job in this run, and the names of
+        # the jobs of the user in the queue
+        self.refused     = False
+        self.queued      = None
         self.root        = os.getcwd()
         self.verbose     = args.verbose
         self.vdw0        = args.vdw0
@@ -464,17 +480,29 @@ class Psi4jobs:
             lot += "-fc"
         return lot
 
-    def run_one_job(self, job:str):
+    def run_one_job(self, job:str)->bool:
+        '''Submit a job script, or run it if there is no queue. Returns
+        whether the job was submitted. After the queue refused a job,
+        for instance since the user has as many jobs as allowed, no more
+        jobs are submitted in this run.'''
         if self.dryrun:
             if self.verbose:
                 print("Not submitting %s" % job)
-            return
+            return True
+        if self.refused:
+            return False
         if shutil.which(self.submit):
-            os.system(self.submit + " " + job)
+            result = subprocess.run([ self.submit, job ])
+            if result.returncode != 0:
+                self.refused = True
+                print("%s did not accept %s, no more jobs are submitted in this run. Run this again later to submit the rest." %
+                      ( self.submit, os.path.join(os.getcwd(), job) ))
+                return False
         else:
             os.chmod(job, 0o755)
             # TODO: Check for path
             os.system("./%s 2>&1 output.dat &" % job)
+        return True
 
     def write_job_runtime_setup(self, outf):
         outf.write("submit_dir = Path(os.environ.get('SLURM_SUBMIT_DIR', Path(__file__).resolve().parent)).resolve()\n")
@@ -663,9 +691,9 @@ print("Memory for Psi4 %.1f GB" % ( psi4_mem/1.0e9 ), flush=True)
         else:
             outf.write("#SBATCH -p CLUSTER,CLUSTER-AMD\n")
 
-    def write_job_header(self, outf, outfile:str, mult:int):
+    def write_job_header(self, outf, outfile:str, mult:int, jobname:str=None):
         outf.write("#!/usr/bin/env python3\n")
-        self.write_sbatch_header(outf)
+        self.write_sbatch_header(outf, jobname)
         outf.write("import atexit\n")
         outf.write("import os, shutil, sys, tempfile\n")
         outf.write("from pathlib import Path\n")
@@ -1241,14 +1269,15 @@ while (table[ib][0]-table[ia][0]) > toler:
             lines += [ " noreorient", " nocom", " symmetry c1" ]
         return lines
 
-    def write_monomer_input(self, myname:str, q1:int, m1:int, label1:list, xyz1ori:list)->str:
+    def write_monomer_input(self, myname:str, q1:int, m1:int, label1:list, xyz1ori:list,
+                            jobname:str=None)->str:
         if not label1 or len(label1) == 0:
             print("Incorrect input to write_monomer_input")
             return None
         myjob = myname + ".py"
         with open(myjob, "w") as outf:
             outfile = myname + ".log"
-            self.write_job_header(outf, outfile, m1)
+            self.write_job_header(outf, outfile, m1, jobname)
             extrabasis = {}
             outf.write("geometry= \"\"\"\n")
             for line in self.geometry_lines(q1, m1, label1, xyz1ori):
@@ -1497,18 +1526,74 @@ while (table[ib][0]-table[ia][0]) > toler:
             # One calculation of the structure in xyz/monomers
             label1, xyz1 = get_xyz(monomer, True, elements.atomprops)
             if label1 and len(label1) > 0:
-                idir, my_idir = next_idir(0)
-                os.makedirs(my_idir, exist_ok=False)
-                os.chdir(my_idir)
-                myjob = self.write_monomer_input(my_idir, charge, mult, label1, xyz1)
-                self.run_one_job(myjob)
-                os.chdir("..")
+                self.run_single_monomer(monomer, charge, mult, label1, xyz1)
             else:
                 print(f"Problem reading the structure of {monomer}. Got label {label1}")
         else:
             self.run_monomer_series(monomer, charge, mult)
         # Back to where we started before this job
         os.chdir(curdir)
+
+    def run_single_monomer(self, monomer:str, charge:int, mult:int, label1:list, xyz1:list):
+        '''One calculation of a monomer, in the current directory
+        (the one of the monomer). A calculation of the same structure
+        that is there already is not done again when it has finished,
+        when it is in a results database (-db), when its job is in the
+        queue, or when it started and did not finish (delete its
+        directory to run it again). If its job never started, for
+        instance since the queue did not accept it, it is submitted
+        again. Otherwise the calculation goes in a new directory.'''
+        geometry = self.geometry_lines(charge, mult, label1, xyz1)
+        stored   = {}
+        if self.databases:
+            stored = self.stored_calcs(self.scandir, monomer)
+            for name, old in stored.items():
+                if old is None or old == geometry:
+                    print("%s: finished before, %s is in the database" % ( monomer, name ))
+                    return
+        jobname = self.monomer_jobname(monomer)
+        for name in index_dirs():
+            old = script_geometry(os.path.join(name, name + ".py"))
+            finished = (conformation_finished(name, name, self.optimize) or
+                        os.path.isfile(os.path.join(name, "results.json")))
+            if old is None and not finished:
+                # Not a calculation that this can be sure about
+                if not self.databases:
+                    print("%s: directory %s has no input script; if results_db.py removed its files, give the database with -db" %
+                          ( monomer, name ))
+                continue
+            if old is not None and old != geometry:
+                # Another structure, for instance from an older file
+                continue
+            if finished:
+                print("%s: finished before in %s" % ( monomer, name ))
+            elif self.in_queue(jobname):
+                print("%s: job %s is in the queue already" % ( monomer, jobname ))
+            elif calculation_started(name, name):
+                print("%s: the calculation in %s started and did not finish, delete the directory to run it again" %
+                      ( monomer, name ))
+            else:
+                os.chdir(name)
+                # Write it again, the flags may have changed
+                myjob = self.write_monomer_input(name, charge, mult, label1, xyz1, jobname)
+                if self.run_one_job(myjob) and not self.dryrun:
+                    print("%s: submitted %s again" % ( monomer, name ))
+                os.chdir("..")
+            return
+        # A new directory, not one of a calculation in the database
+        idir, my_idir = next_idir(0)
+        while my_idir in stored:
+            idir, my_idir = next_idir(idir + 1)
+        os.makedirs(my_idir, exist_ok=False)
+        os.chdir(my_idir)
+        myjob = self.write_monomer_input(my_idir, charge, mult, label1, xyz1, jobname)
+        if self.run_one_job(myjob) and not self.dryrun:
+            print("%s: submitted %s" % ( monomer, my_idir ))
+        os.chdir("..")
+
+    def monomer_jobname(self, monomer:str)->str:
+        '''The name in the queue of the job of a monomer.'''
+        return "%s-%s-%s" % ( self.lot(), self.scandir, monomer )
 
     def stored_calcs(self, calctype:str, system:str)->dict:
         '''The calculations of system in the results databases (-db), for
@@ -1598,7 +1683,7 @@ while (table[ib][0]-table[ia][0]) > toler:
         print(msg)
         if len(todo) == 0:
             return
-        jobname = "%s-%s-%s" % ( self.lot(), self.scandir, monomer )
+        jobname = self.monomer_jobname(monomer)
         series  = self.write_series_script(monomer + "-series.py", jobname, todo)
         if self.in_queue(jobname):
             print("Job %s is in the queue already, the series script is not submitted again" % jobname)
@@ -1628,15 +1713,18 @@ while (table[ib][0]-table[ia][0]) > toler:
 
     def in_queue(self, jobname:str)->bool:
         '''Whether a job of the user with this name is waiting or running
-        in the Slurm queue.'''
+        in the Slurm queue. The queue is read once per run.'''
         if self.dryrun or not shutil.which("squeue"):
             return False
-        user = os.environ.get("USER") or os.environ.get("LOGNAME")
-        if not user:
-            return False
-        result = subprocess.run([ "squeue", "-h", "-u", user, "-n", jobname, "-o", "%i" ],
-                                capture_output=True, text=True)
-        return result.returncode == 0 and len(result.stdout.strip()) > 0
+        if self.queued is None:
+            self.queued = set()
+            user = os.environ.get("USER") or os.environ.get("LOGNAME")
+            if user:
+                result = subprocess.run([ "squeue", "-h", "-u", user, "-o", "%j" ],
+                                        capture_output=True, text=True)
+                if result.returncode == 0:
+                    self.queued = set([ line.strip() for line in result.stdout.splitlines() ])
+        return jobname in self.queued
     
     def get_user_pdbfiles(self, template:str)->list:
         if self.userfile_list:
@@ -1795,11 +1883,11 @@ as being relative to the sum of the Van der Waals radii of the closest atoms.
     parser.add_argument("-scratch", "--scratch_dir", help="Directory in which each job makes its own scratch directory, below psi4_act, named after the calculation and the Slurm job ID. Without this flag the first usable directory of the environment variables SLURM_TMPDIR, LOCAL_SCRATCH, SCRATCH, PDC_TMP, TMPDIR, TMP and TEMP is used. If there is none, the job runs in the directory of the calculation. Results are copied back after the job finishes, then the scratch directory is deleted.", type=str, default=None)
     submit = "sbatch"
     parser.add_argument("-submit", "--submit", help="Command to submit to batch system, default "+submit, type=str, default=submit)
-    parser.add_argument("-db", "--db", nargs="+", help="Results database(s) of results_db.py. With -conf a calculation that is in one of them, for the same method and basis set, has finished, also if its files were removed with results_db.py add -remove_files or its directory is gone. It is left alone if the input script in the database has another structure.", type=str, default=None)
+    parser.add_argument("-db", "--db", nargs="+", help="Results database(s) of results_db.py. With -monomers a calculation that is in one of them, for the same method and basis set, has finished, also if its files were removed with results_db.py add -remove_files or its directory is gone. With -conf it is left alone if the input script in the database has another structure.", type=str, default=None)
     args = parser.parse_args()
     check_lot_args(parser, args)
-    if args.db and args.conformations is None:
-        parser.error("-db works with -conf only")
+    if args.db and args.monomers is None:
+        parser.error("-db works with -monomers only")
     if not 0 < args.memfrac <= 1:
         parser.error("-memfrac should be larger than 0 and at most 1")
     if args.memory < 0:
