@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+'''Tests of update_compounds.py, which puts the structures of geometry
+optimizations into the sdf files of the compounds. The optimizations are
+made up here: files index-output.xyz as run_calcs.py -opt writes them.'''
+
+import os, shutil, subprocess, sys
+import pytest
+
+here      = os.path.dirname(os.path.abspath(__file__))
+saptact   = os.path.dirname(here)
+sys.path.insert(0, saptact)
+import results_db as rdb
+
+script    = os.path.join(saptact, "update_compounds.py")
+compounds = os.path.join(here, "compounds")
+data      = os.path.join(here, "data")
+method    = "MP2"
+basis     = "aug-cc-pvtz"
+optdir    = os.path.join("%s-%s" % ( method, basis ), "monomer-opt")
+# An optimized water, not in the frame of the file in tests/compounds
+water     = [ ( "O", [ 0.1, 0.0, 0.0659148 ] ),
+              ( "H", [ 0.1, 0.7566199, -0.5230579 ] ),
+              ( "H", [ 0.1, -0.7566199, -0.5230579 ] ) ]
+
+def write_xyz(root, compound:str, index:str, energy:float, atoms:list):
+    '''The output file of an optimization.'''
+    mydir = root / optdir / compound / index
+    os.makedirs(mydir, exist_ok=True)
+    with open(mydir / ( index + "-output.xyz" ), "w") as outf:
+        outf.write("%5d\n%12.8f\n" % ( len(atoms), energy ))
+        for elem, xyz in atoms:
+            outf.write("%5s  %12.8f  %12.8f  %12.8f\n" % ( elem, xyz[0], xyz[1], xyz[2] ))
+
+def read_atoms(path)->list:
+    '''The atoms of the first structure in an sdf file.'''
+    with open(path, "r") as inf:
+        lines = inf.read().splitlines()
+    natom = int(lines[3][0:3])
+    return [ ( line[31:34].strip(), [ float(line[0:10]), float(line[10:20]), float(line[20:30]) ] )
+             for line in lines[4:4+natom] ]
+
+def read_text(path)->str:
+    with open(path, "r", newline="") as inf:
+        return inf.read()
+
+@pytest.fixture
+def root(tmp_path):
+    '''A working directory with copies of the structures of the compounds.'''
+    root = tmp_path / "root"
+    shutil.copytree(compounds, root / "COMPOUNDS")
+    return root
+
+def update(root, flags:list=[])->str:
+    run = subprocess.run([ sys.executable, script, "-method", method, "-basis", basis,
+                           "-compounds", "COMPOUNDS" ] + flags,
+                         cwd=root, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    return run.stdout
+
+def test_lowest_energy_structure(root):
+    sdf      = root / "COMPOUNDS" / "water.sdf"
+    original = read_text(sdf).splitlines()
+    higher   = [ ( elem, [ x + 0.5 for x in xyz ] ) for elem, xyz in water ]
+    write_xyz(root, "water", "0000", -76.30, higher)
+    write_xyz(root, "water", "0001", -76.34409167, water)
+    write_xyz(root, "water", "0002", -76.31, higher)
+    stdout = update(root)
+    assert "water: updated from %s," % os.path.join(optdir, "water", "0001") in stdout
+    assert "Updated 1 structures in COMPOUNDS, 0 had the optimized structure already." in stdout
+    lines = read_text(sdf).splitlines()
+    assert lines[4:7] == [ "    0.1000    0.0000    0.0659 O   0  0  0  0  0  0  0  0  0  0  0  0",
+                           "    0.1000    0.7566   -0.5231 H   0  0  0  0  0  0  0  0  0  0  0  0",
+                           "    0.1000   -0.7566   -0.5231 H   0  0  0  0  0  0  0  0  0  0  0  0" ]
+    assert lines[2] == "Psi4 MP2/aug-cc-pvtz optimization, energy -76.34409167 Hartree"
+    # All else is as it was
+    assert lines[:2] == original[:2] and lines[3] == original[3] and lines[7:] == original[7:]
+
+    # Nothing to do the second time
+    updated = read_text(sdf)
+    stdout  = update(root)
+    assert "Updated 0 structures in COMPOUNDS, 1 had the optimized structure already." in stdout
+    assert read_text(sdf) == updated
+
+def test_data_items_and_atom_properties(root):
+    sdf      = root / "COMPOUNDS" / "alanine.sdf"
+    original = read_text(sdf).splitlines()
+    moved    = [ ( elem, [ xyz[0] + 1, xyz[1] - 2, xyz[2] + 3 ] ) for elem, xyz in read_atoms(sdf) ]
+    write_xyz(root, "alanine", "0000", -323.0, moved)
+    assert "alanine: updated" in update(root)
+    lines = read_text(sdf).splitlines()
+    assert read_atoms(sdf) == [ ( elem, [ pytest.approx(x, abs=1e-4) for x in xyz ] ) for elem, xyz in moved ]
+    # The chirality flag of the second atom and the bonds
+    assert lines[5][30:] == original[5][30:] == " C   0  0  2  0  0  0  0  0  0  0  0  0"
+    assert lines[17:30] == original[17:30]
+    items = { lines[i].split("<")[1].split(">")[0]: lines[i+1]
+              for i in range(len(lines)) if lines[i].startswith(">") }
+    assert items == { "program": "Psi4", "basis": basis, "method": method }
+    assert lines[-1] == "$$$$" and len(lines) == len(original)
+
+def test_bonds_changed(root):
+    sdf      = root / "COMPOUNDS" / "alanine.sdf"
+    original = read_text(sdf)
+    atoms    = read_atoms(sdf)
+    # The proton of the acid, atom 7, moves to the nitrogen, atom 1
+    nitrogen = atoms[0][1]
+    atoms[6] = ( "H", [ nitrogen[0] + 0.3, nitrogen[1] + 0.9, nitrogen[2] + 0.3 ] )
+    write_xyz(root, "alanine", "0000", -323.0, atoms)
+    stdout = update(root)
+    assert "Updated 0 structures" in stdout and "1 compounds were not updated:" in stdout
+    assert "alanine: the bonds changed (broken: O4-H7; formed: N1-H7), use -force if this is correct" in stdout
+    assert read_text(sdf) == original
+
+    assert "alanine: updated" in update(root, [ "-force" ])
+    assert read_atoms(sdf)[6][1] == [ pytest.approx(x, abs=1e-4) for x in atoms[6][1] ]
+
+def test_other_stereoisomer(root):
+    pytest.importorskip("rdkit")
+    sdf      = root / "COMPOUNDS" / "alanine.sdf"
+    original = read_text(sdf)
+    # The mirror image has the same bonds
+    mirror   = [ ( elem, [ -xyz[0], xyz[1], xyz[2] ] ) for elem, xyz in read_atoms(sdf) ]
+    write_xyz(root, "alanine", "0000", -323.0, mirror)
+    stdout = update(root)
+    assert "alanine: the stereochemistry changed from " in stdout and "[C@" in stdout
+    assert "use -force if this is correct" in stdout
+    assert read_text(sdf) == original
+
+    assert "alanine: updated" in update(root, [ "-force" ])
+    assert read_atoms(sdf) == [ ( elem, [ pytest.approx(x, abs=1e-4) for x in xyz ] ) for elem, xyz in mirror ]
+
+def test_other_atoms(root):
+    sdf      = root / "COMPOUNDS" / "water.sdf"
+    original = read_text(sdf)
+    # Another order of the atoms, and another compound
+    write_xyz(root, "water", "0000", -76.3, [ water[1], water[0], water[2] ])
+    write_xyz(root, "ethanol-trans", "0000", -154.0, water)
+    stdout = update(root, [ "-force" ])
+    assert "water: the atoms H O H differ from O H H in the file" in stdout
+    assert "ethanol-trans: the atoms O H H differ from" in stdout
+    assert read_text(sdf) == original
+
+def test_selection_and_dryrun(root):
+    sdf      = root / "COMPOUNDS" / "water.sdf"
+    original = read_text(sdf)
+    write_xyz(root, "water", "0000", -76.34409167, water)
+    write_xyz(root, "alanine", "0000", -323.0, read_atoms(root / "COMPOUNDS" / "alanine.sdf"))
+    write_xyz(root, "neon", "0000", -128.8, [ ( "Ne", [ 0.0, 0.0, 0.0 ] ) ])
+    # An optimization that did not finish
+    os.makedirs(root / optdir / "1-butanol" / "0000")
+    with open(root / "sel.dat", "w") as outf:
+        outf.write("water\nneon\n1-butanol|Train\n")
+
+    stdout = update(root, [ "-monomers", "sel.dat", "-dryrun" ])
+    assert "water: would be updated" in stdout and "Would update 1 structures" in stdout
+    assert read_text(sdf) == original
+
+    stdout = update(root, [ "-monomers", "sel.dat" ])
+    assert "water: updated" in stdout and not "alanine" in stdout
+    assert "2 compounds were not updated:" in stdout
+    assert "neon: there is no file %s" % os.path.join("COMPOUNDS", "neon.sdf") in stdout
+    assert "1-butanol: no optimized structure at the MP2/aug-cc-pvtz level of theory" in stdout
+    assert read_text(sdf) != original
+
+def test_structure_from_results_json(root):
+    # The optimization of water in the test data has no output file
+    calc = os.path.join(optdir, "water", "0000")
+    shutil.copytree(os.path.join(data, calc), root / calc)
+    # One without a structure, and one that the output file overrules
+    os.makedirs(root / optdir / "water" / "0001")
+    with open(root / optdir / "water" / "0001" / "results.json", "w") as outf:
+        outf.write('{ "energies": { "energy": -77.0 }, "mols": [] }\n')
+    shutil.copytree(root / calc, root / optdir / "alanine" / "0000")
+    alanine = read_atoms(root / "COMPOUNDS" / "alanine.sdf")
+    write_xyz(root, "alanine", "0000", -323.0, alanine)
+    stdout = update(root)
+    assert "No complete structure in %s" % os.path.join(optdir, "water", "0001") in stdout
+    assert "water: updated from %s, energy -76.34409167 Hartree" % calc in stdout
+    assert "alanine: updated" in stdout
+    lines = read_text(root / "COMPOUNDS" / "water.sdf").splitlines()
+    assert lines[4:7] == [ "    0.0000    0.0000    0.0659 O   0  0  0  0  0  0  0  0  0  0  0  0",
+                           "    0.0000    0.7566   -0.5231 H   0  0  0  0  0  0  0  0  0  0  0  0",
+                           "    0.0000   -0.7566   -0.5231 H   0  0  0  0  0  0  0  0  0  0  0  0" ]
+    assert [ elem for elem, xyz in read_atoms(root / "COMPOUNDS" / "alanine.sdf") ] == [ elem for elem, xyz in alanine ]
+
+def test_line_endings_kept(root):
+    sdf = root / "COMPOUNDS" / "water.sdf"
+    with open(sdf, "w", newline="") as outf:
+        outf.write(read_text(os.path.join(compounds, "water.sdf")).replace("\n", "\r\n"))
+    write_xyz(root, "water", "0000", -76.34409167, water)
+    assert "water: updated" in update(root)
+    text = read_text(sdf)
+    assert text.count("\r\n") == text.count("\n") == 11
+    assert "    0.1000    0.7566   -0.5231 H   0  0  0  0  0  0  0  0  0  0  0  0\r\n" in text
+
+def test_structure_from_database(root, tmp_path):
+    # The optimization of water in the test data, with an output file
+    calc = os.path.join(optdir, "water", "0000")
+    shutil.copytree(os.path.join(data, calc), root / calc)
+    os.remove(root / calc / "results.json")
+    write_xyz(root, "water", "0000", -76.34409167, water)
+    path = rdb.create_db(str(tmp_path / "opt"))
+    con  = rdb.open_db(path, readonly=False)
+    try:
+        summary = rdb.add_calcs(con, str(root), method, basis,
+                                monoq={ "water": { "charge": 0, "mult": 1, "natom": 3 } })
+    finally:
+        con.close()
+    # The database is all there is
+    shutil.rmtree(root / ( "%s-%s" % ( method, basis ) ))
+
+    assert "Updated 0 structures" in update(root)
+    stdout = update(root, [ "-db", path ])
+    assert "water: updated from opt.db: %s" % os.path.join(optdir, "water", "0000") in stdout
+    assert read_atoms(root / "COMPOUNDS" / "water.sdf") == [
+        ( elem, [ pytest.approx(x, abs=1e-4) for x in xyz ] ) for elem, xyz in water ]
+    # Another level of theory
+    assert "Updated 0 structures" in update(root, [ "-db", path, "-basis", "aug-cc-pvdz" ])

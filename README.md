@@ -306,6 +306,36 @@ The script needs Python 3.14 or newer, or else the Python package *zstandard*
 ```
 for more information.
 
+## Updating the structures in ACT-utilities
+The script *update_compounds.py* puts the structures from geometry optimizations (`run_calcs.py -opt`) into the
+directory *COMPOUNDS* of ACT-utilities. Give it the directory in your copy of the ACT-utilities repository,
+such that you can inspect the changes with git and make a pull request there:
+```
+./update_compounds.py -method MP2 -basis aug-cc-pvtz -compounds ~/ACT-utilities/share/COMPOUNDS -dryrun
+```
+With -dryrun the script prints what it would do without changing any file. It reads the optimizations in
+*MP2-aug-cc-pvtz/monomer-opt* below the working directory, and those in the results databases given with -db.
+The structure is taken from the file *i-output.xyz*, which an optimization writes when it has finished, or
+else from the final structure in *results.json* (in a database: the content of that file), which is there for
+converged optimizations only. If a compound has more than one optimized structure, for instance
+from different conformations, the one with the lowest energy is used. All compounds with an optimized structure
+are updated, or those in a selection file (flag -monomers).
+
+In *compound.sdf* the coordinates of the first structure are replaced and the comment line gets the level of
+theory and the energy. The data items *program*, *method* and *basis* are changed if the file has them. The atoms and their
+order, the bonds, the other data items and further structures in the file stay as they are. Therefore a
+compound is not updated, and listed at the end with the reason, if
+- there is no file *compound.sdf*,
+- the elements of the atoms, in the order of the calculation, differ from those in the file,
+- bonds formed or broke during the optimization, for instance a proton that moved in a zwitterion. Two
+  atoms count as bonded if their distance is less than 1.3 times the sum of their covalent radii, and the
+  optimized structure is compared to the one in the file,
+- the optimized structure is another stereoisomer than the one in the file. This is checked with
+  [RDKit](https://www.rdkit.org), and not at all if that is not installed.
+
+With -force the last two checks are skipped. Running the script again changes nothing. Note that
+*run_calcs.py* starts a new calculation for a compound whose structure in *COMPOUNDS* changed.
+
 ## Tests
 The directory *tests* has tests of the reader of Psi4 log files (*psi4reader.py*), of the results database and of the molprop writer (*molprop_writer.py*), on a few small
 Psi4 calculations, and of the script that generates conformations. Run them with
