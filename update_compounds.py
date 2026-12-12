@@ -11,12 +11,14 @@ there if the optimization converged. If a compound has more than one
 optimized structure, the one with the lowest energy is used.
 
 In compound.sdf only the coordinates of the first structure, the comment
-line and, if the file has them, the data items program, method and basis
-are changed. The atoms, their order, the bonds and all else stay as they
-are, therefore a compound is left alone if its atoms differ from those
-in the file, if bonds formed or broke during the optimization, or if the
-optimized structure is another stereoisomer. The last check needs RDKit
-and is left out, with a message, if that is not installed.'''
+line and the data items program, method, basis, energy and energy_unit
+are changed; the items that the file does not have are added. The energy
+is the final energy of the optimization, in Hartree. The atoms, their
+order, the bonds and all else stay as they are, therefore a compound is
+left alone if its atoms differ from those in the file, if bonds formed
+or broke during the optimization, or if the optimized structure is
+another stereoisomer. The last check needs RDKit and is left out, with a
+message, if that is not installed.'''
 
 import argparse, json, math, os, sys
 
@@ -224,14 +226,38 @@ def update_sdf(path:str, structure:dict, method:str, basis:str, force:bool, dryr
     replace(2, ( "Psi4 %s/%s optimization, energy %.8f Hartree" %
                  ( method, basis, structure["energy"] ) )[:80])
     # The data items of the first structure that describe the calculation
-    items = { "program": "Psi4", "method": method, "basis": basis }
+    items = { "program": "Psi4", "method": method, "basis": basis,
+              "energy": "%.8f" % structure["energy"], "energy_unit": "Hartree" }
+    eol   = lines[3][len(lines[3].rstrip("\r\n")):] or "\n"
     i     = 4 + natom + nbond
-    while i+1 < len(lines) and not lines[i].startswith("$$$$"):
+    while i < len(lines) and not lines[i].startswith("$$$$"):
         if lines[i].startswith(">"):
-            for key, value in items.items():
+            for key in list(items.keys()):
                 if lines[i].find("<%s>" % key) >= 0:
-                    replace(i+1, value)
+                    value = items.pop(key)
+                    if ( i+1 < len(lines) and len(lines[i+1].strip()) > 0 and
+                         not lines[i+1].startswith("$$$$") ):
+                        replace(i+1, value)
+                    else:
+                        # An item without a value
+                        lines.insert(i+1, value + eol)
         i += 1
+    # The other items go to the end of the structure, which is line i
+    if i == len(lines):
+        # No end of the structure, as in a mol file
+        while len(lines[-1].strip()) == 0:
+            lines.pop()
+        if not lines[-1].endswith(( "\r", "\n" )):
+            lines[-1] += eol
+        lines.append("$$$$" + eol)
+        i = len(lines) - 1
+    new = []
+    if len(lines[i-1].strip()) > 0 and not lines[i-1].startswith("M  END"):
+        # The item before has no empty line after its value
+        new.append(eol)
+    for key, value in items.items():
+        new += [ ">  <%s>%s" % ( key, eol ), value + eol, eol ]
+    lines[i:i] = new
     if lines == original:
         return False, ""
     if not force:
