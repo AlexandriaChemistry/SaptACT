@@ -72,8 +72,10 @@ def test_lowest_energy_structure(root):
                            "    0.1000    0.7566   -0.5231 H   0  0  0  0  0  0  0  0  0  0  0  0",
                            "    0.1000   -0.7566   -0.5231 H   0  0  0  0  0  0  0  0  0  0  0  0" ]
     assert lines[2] == "Psi4 MP2/aug-cc-pvtz optimization, energy -76.34409167 Hartree"
-    # All else is as it was
-    assert lines[:2] == original[:2] and lines[3] == original[3] and lines[7:] == original[7:]
+    # All else is as it was, but for the data items at the end
+    assert lines[:2] == original[:2] and lines[3] == original[3] and lines[7:10] == original[7:10]
+    assert lines[10:] == [ ">  <program>", "Psi4", "", ">  <method>", method, "", ">  <basis>", basis, "",
+                           ">  <energy>", "-76.34409167", "", ">  <energy_unit>", "Hartree", "", "$$$$" ]
 
     # Nothing to do the second time
     updated = read_text(sdf)
@@ -92,10 +94,17 @@ def test_data_items_and_atom_properties(root):
     # The chirality flag of the second atom and the bonds
     assert lines[5][30:] == original[5][30:] == " C   0  0  2  0  0  0  0  0  0  0  0  0"
     assert lines[17:30] == original[17:30]
-    items = { lines[i].split("<")[1].split(">")[0]: lines[i+1]
-              for i in range(len(lines)) if lines[i].startswith(">") }
-    assert items == { "program": "Psi4", "basis": basis, "method": method }
-    assert lines[-1] == "$$$$" and len(lines) == len(original)
+    # The items the file has are changed, the energy is added after them
+    assert lines[30:] == [ ">  <program>", "Psi4", "", ">  <basis>", basis, "", ">  <method>", method, "",
+                           ">  <energy>", "-323.00000000", "", ">  <energy_unit>", "Hartree", "", "$$$$" ]
+    assert len(lines) == len(original) + 6
+
+    # The energy of another optimization replaces it
+    write_xyz(root, "alanine", "0001", -323.5, moved)
+    assert "alanine: updated" in update(root)
+    newer = read_text(sdf).splitlines()
+    assert newer[39:41] == [ ">  <energy>", "-323.50000000" ]
+    assert [ i for i in range(len(lines)) if lines[i] != newer[i] ] == [ 2, 40 ] and len(newer) == len(lines)
 
 def test_bonds_changed(root):
     sdf      = root / "COMPOUNDS" / "alanine.sdf"
@@ -189,8 +198,56 @@ def test_line_endings_kept(root):
     write_xyz(root, "water", "0000", -76.34409167, water)
     assert "water: updated" in update(root)
     text = read_text(sdf)
-    assert text.count("\r\n") == text.count("\n") == 11
+    assert text.count("\r\n") == text.count("\n") == 26
     assert "    0.1000    0.7566   -0.5231 H   0  0  0  0  0  0  0  0  0  0  0  0\r\n" in text
+
+def test_data_items_in_other_files(root):
+    sdf   = root / "COMPOUNDS" / "water.sdf"
+    lines = read_text(os.path.join(compounds, "water.sdf")).splitlines()
+    assert lines[-2:] == [ "M  END", "$$$$" ]
+    variants = {
+        # A mol file, without the end of the structure
+        "mol":      ( lines[:-1] + [ "", "" ], [] ),
+        # No newline at the end of the file
+        "newline":  ( lines[:-1], [] ),
+        # An item without an empty line after it, and one without a value
+        "items":    ( lines[:-1] + [ "> <PUBCHEM_COMPOUND_CID>", "962", ">  <method>", "", "$$$$" ],
+                      [ "> <PUBCHEM_COMPOUND_CID>", "962", ">  <method>", method, "" ] ),
+        # A second structure, that stays as it is
+        "second":   ( lines + lines, [] ) }
+    write_xyz(root, "water", "0000", -76.34409167, water)
+    for name, ( content, kept ) in variants.items():
+        with open(sdf, "w") as outf:
+            outf.write("\n".join(content) + ( "" if name == "newline" else "\n" ))
+        assert "water: updated" in update(root), name
+        expect = lines[:2] + [ "Psi4 MP2/aug-cc-pvtz optimization, energy -76.34409167 Hartree", lines[3],
+                               "    0.1000    0.0000    0.0659 O   0  0  0  0  0  0  0  0  0  0  0  0",
+                               "    0.1000    0.7566   -0.5231 H   0  0  0  0  0  0  0  0  0  0  0  0",
+                               "    0.1000   -0.7566   -0.5231 H   0  0  0  0  0  0  0  0  0  0  0  0" ]
+        expect += lines[7:10] + kept + [ ">  <program>", "Psi4", "" ]
+        if name != "items":
+            expect += [ ">  <method>", method, "" ]
+        expect += [ ">  <basis>", basis, "", ">  <energy>", "-76.34409167", "",
+                    ">  <energy_unit>", "Hartree", "", "$$$$" ]
+        if name == "second":
+            expect += lines
+        text = read_text(sdf)
+        assert text.splitlines() == expect and text.endswith("$$$$\n"), name
+        # Nothing to do the second time
+        assert "Updated 0 structures" in update(root), name
+        assert read_text(sdf) == text, name
+
+def test_data_items_read_by_rdkit(root):
+    Chem = pytest.importorskip("rdkit.Chem")
+    write_xyz(root, "alanine", "0000", -323.0, read_atoms(root / "COMPOUNDS" / "alanine.sdf"))
+    write_xyz(root, "water", "0000", -76.34409167, water)
+    update(root)
+    for compound, energy in [ ( "alanine", -323.0 ), ( "water", -76.34409167 ) ]:
+        mols = list(Chem.SDMolSupplier(str(root / "COMPOUNDS" / ( compound + ".sdf" )), removeHs=False))
+        assert len(mols) == 1 and mols[0] is not None
+        props = mols[0].GetPropsAsDict()
+        assert props["energy"] == pytest.approx(energy, abs=1e-8) and props["energy_unit"] == "Hartree"
+        assert ( props["program"], props["method"], props["basis"] ) == ( "Psi4", method, basis )
 
 def test_structure_from_database(root, tmp_path):
     # The optimization of water in the test data, with an output file

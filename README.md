@@ -322,7 +322,17 @@ from different conformations, the one with the lowest energy is used. All compou
 are updated, or those in a selection file (flag -monomers).
 
 In *compound.sdf* the coordinates of the first structure are replaced and the comment line gets the level of
-theory and the energy. The data items *program*, *method* and *basis* are changed if the file has them. The atoms and their
+theory and the energy. The calculation is also described in data items of the structure, which are changed if
+the file has them and added otherwise: *program* (Psi4), *method*, *basis*, *energy*, the final energy of the
+optimization, and *energy_unit* (Hartree):
+```
+>  <energy>
+-76.34409167
+
+>  <energy_unit>
+Hartree
+```
+A file without the line `$$$$` that ends a structure gets one. The atoms and their
 order, the bonds, the other data items and further structures in the file stay as they are. Therefore a
 compound is not updated, and listed at the end with the reason, if
 - there is no file *compound.sdf*,
