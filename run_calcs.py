@@ -762,7 +762,10 @@ print("Memory for Psi4 %.1f GB" % ( psi4_mem/1.0e9 ), flush=True)
         if sn in os.environ:
             outf.write("#SBATCH -A naiss2025-3-3\n")
             if os.environ[sn] == "dardel":
-                outf.write("#SBATCH -p shared\n")
+                partition = "shared"
+                if self.ncores == 128:
+                    partition = "main"
+                outf.write(f"#SBATCH -p {partition}\n")
         else:
             outf.write("#SBATCH -p CLUSTER,CLUSTER-AMD\n")
 
