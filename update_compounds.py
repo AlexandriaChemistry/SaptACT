@@ -19,8 +19,12 @@ left alone if its atoms differ from those in the file, if bonds formed
 or broke during the optimization, or if the optimized structure is
 another stereoisomer. The bonds of the optimized structure follow from
 the distances between the atoms and are compared with the bond table of
-the file. The stereochemistry check needs RDKit and is left out, with a
-message, if that is not installed.'''
+the file: a bond of the file is broken if it is longer than 1.35 times
+the sum of the covalent radii, and two other atoms are bonded if they
+are closer than 1.3 times that sum, except two atoms bonded to the same
+atom with an angle of 75 degrees or more at that atom (as across a
+four-membered ring). The stereochemistry check needs RDKit and is left
+out, with a message, if that is not installed.'''
 
 import argparse, json, math, os, sys
 
@@ -39,9 +43,21 @@ covalent_radius = {
     "Sb": 1.39, "Te": 1.38, "I": 1.39, "Xe": 1.40, "Cs": 2.44, "Ba": 2.15 }
 # For elements that are not in the table
 default_radius = 1.5
-# Two atoms are bonded if their distance is less than this times the
-# sum of their covalent radii
+# Two atoms that are not bonded in the file count as bonded in the
+# optimized structure if their distance is less than this times the sum
+# of their covalent radii
 bond_factor    = 1.3
+# A bond of the file counts as broken only if it is longer than this
+# times the sum of the covalent radii. Some bonds are long, such as N-N
+# in dinitrogen trioxide and O-F in dioxygen difluoride (1.31-1.32 times
+# the sum in MP2 structures).
+broken_factor  = 1.35
+# Two atoms bonded to the same atom count as bonded only if the angle at
+# that atom is less than this, in degrees: such a bond makes a
+# three-membered ring. Without this limit the atoms across a
+# four-membered ring (angles of 80-95 degrees) and the iodines of CH2I2
+# (115 degrees) would count as bonded.
+ring3_angle    = 75
 
 def read_output_xyz(text:str):
     '''The energy (Hartree), elements and coordinates (Angstrom) in the
@@ -139,15 +155,37 @@ def database_structures(found:dict, names:list, method:str, basis:str, selection
     finally:
         data.close()
 
-def bonded_pairs(elem:list, coords:list)->set:
-    '''The pairs of atoms that are close enough to be bonded.'''
-    radius = [ covalent_radius.get(e.capitalize(), default_radius) for e in elem ]
-    pairs  = set()
+def angle(a:list, b:list, c:list)->float:
+    '''The angle a-b-c in degrees.'''
+    u   = [ a[k] - b[k] for k in range(3) ]
+    v   = [ c[k] - b[k] for k in range(3) ]
+    cos = sum([ u[k]*v[k] for k in range(3) ]) / ( math.hypot(*u)*math.hypot(*v) )
+    return math.degrees(math.acos(max(-1.0, min(1.0, cos))))
+
+def bond_changes(elem:list, coords:list, bonds:set)->tuple:
+    '''The bonds of the set (pairs of atoms counted from 0) that are
+    broken in the structure and the pairs of atoms that formed a bond
+    that is not in the set, judged from the distances.'''
+    radius    = [ covalent_radius.get(e.capitalize(), default_radius) for e in elem ]
+    neighbors = [ set() for e in elem ]
+    for i, j in bonds:
+        neighbors[i].add(j)
+        neighbors[j].add(i)
+    broken = set()
+    formed = set()
     for i in range(len(elem)):
         for j in range(i+1, len(elem)):
-            if math.dist(coords[i], coords[j]) < bond_factor*(radius[i]+radius[j]):
-                pairs.add(( i, j ))
-    return pairs
+            dist = math.dist(coords[i], coords[j])
+            rsum = radius[i] + radius[j]
+            if ( i, j ) in bonds:
+                if dist > broken_factor*rsum:
+                    broken.add(( i, j ))
+            elif dist < bond_factor*rsum:
+                common = neighbors[i] & neighbors[j]
+                if ( len(common) == 0 or
+                     min([ angle(coords[i], coords[k], coords[j]) for k in common ]) < ring3_angle ):
+                    formed.add(( i, j ))
+    return broken, formed
 
 def table_bonds(lines:list, natom:int)->set:
     '''The pairs of atoms, counted from 0, in the lines of the bond table
@@ -221,12 +259,12 @@ def update_sdf(path:str, structure:dict, method:str, basis:str, force:bool, dryr
         # distances in the optimized structure. The old coordinates are
         # not used: they may be poor enough to suggest bonds that are not
         # there.
-        new    = bonded_pairs(elem, coords)
+        broken, formed = bond_changes(elem, coords, oldbonds)
         change = []
-        if len(oldbonds - new) > 0:
-            change.append("broken: " + pair_names(oldelem, oldbonds - new))
-        if len(new - oldbonds) > 0:
-            change.append("formed: " + pair_names(oldelem, new - oldbonds))
+        if len(broken) > 0:
+            change.append("broken: " + pair_names(oldelem, broken))
+        if len(formed) > 0:
+            change.append("formed: " + pair_names(oldelem, formed))
         if len(change) > 0:
             return False, "the bonds changed (%s), use -force if this is correct" % "; ".join(change)
 
