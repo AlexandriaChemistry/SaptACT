@@ -638,6 +638,8 @@ def test_single_monomer_optimized_in_database(root):
     assert submitted(root) == [] and not os.path.exists(mydir / "0000")
 
 def test_same_structure():
+    # run_calcs.py needs the modules of ACT-utilities
+    pytest.importorskip("mol_csv_api")
     sys.path.insert(0, saptact)
     import run_calcs as rc
     a = [ [ 0.0, 0.0, 0.0 ], [ 1.0, 0.0, 0.0 ], [ 0.0, 1.0, 0.0 ] ]
