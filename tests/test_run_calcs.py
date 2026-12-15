@@ -576,6 +576,79 @@ def test_single_monomer_in_database(root):
     out = run_single(root, [ monomer ], [])
     assert "directory 0000 has no input script" in out and "water: submitted 0001" in out
 
+def write_structure_sdf(path, elem:list, coords:list):
+    # A structure in an sdf file without bonds, rotated by 90 degrees
+    # around z and moved, as update_compounds.py may get it from Psi4
+    with open(path, "w") as outf:
+        outf.write("water\n     RDKit          3D\n\n%3d  0  0  0  0  0  0  0  0  0999 V2000\n" % len(elem))
+        for e, ( x, y, z ) in zip(elem, coords):
+            outf.write("%10.4f%10.4f%10.4f %-3s 0  0  0  0  0  0  0  0  0  0  0  0\n" % ( -y + 1.0, x - 2.0, z + 0.5, e ))
+        outf.write("M  END\n$$$$\n")
+
+def test_single_monomer_optimized(root):
+    # After update_compounds.py the structure in the compounds directory
+    # is the result of the optimization, which is not run again
+    fake_queue(root)
+    mydir = root / lot / "monomer-opt" / monomer
+    run_single(root, [ monomer ])
+    elem   = [ "O", "H", "H" ]
+    coords = [ [ 0.0, 0.0, 0.1173 ], [ 0.0, 0.7572, -0.4692 ], [ 0.0, -0.7572, -0.4692 ] ]
+    with open(mydir / "0000" / "0000-output.xyz", "w") as outf:
+        outf.write("3\n-76.3 Hartree\n")
+        for e, c in zip(elem, coords):
+            outf.write("%s %.10f %.10f %.10f\n" % ( e, c[0], c[1], c[2] ))
+    write_structure_sdf(root / "compounds" / (monomer + ".sdf"), elem, coords)
+    out = run_single(root, [ monomer ], structures=False)
+    assert "water: finished before, the structure is the result of the optimization 0000" in out
+    assert len(submitted(root)) == 1 and sorted(os.listdir(mydir)) == [ "0000" ]
+    # Not for another calculation type
+    out = run_single(root, [ monomer ], [ "-esp" ], structures=False)
+    assert "water: submitted 0000" in out
+    # Another structure is optimized
+    coords[1][1] += 0.01
+    write_structure_sdf(root / "compounds" / (monomer + ".sdf"), elem, coords)
+    out = run_single(root, [ monomer ], structures=False)
+    assert "water: submitted 0001" in out
+
+def test_single_monomer_optimized_in_database(root):
+    # The optimized structure is also found in a results database, when
+    # the files of the optimization are gone
+    sys.path.insert(0, saptact)
+    import results_db as rdb
+    import update_compounds as uc
+    fake_queue(root)
+    mydir = root / lot / "monomer-opt" / monomer
+    os.makedirs(mydir)
+    shutil.copytree(os.path.join(here, "data", lot, "monomer-opt", monomer, "0000"), mydir / "0000")
+    with open(mydir / "0000" / "results.json", "r") as inf:
+        energy, elem, coords = uc.read_results(inf.read())
+    path = rdb.create_db(str(root / "results"))
+    con  = rdb.open_db(path, readonly=False)
+    try:
+        summary = rdb.add_calcs(con, str(root), "MP2", "aug-cc-pvtz",
+                                monoq={ monomer: { "charge": 0, "mult": 1, "natom": 3 } })
+    finally:
+        con.close()
+    assert summary["added"] == 1
+    shutil.rmtree(mydir / "0000")
+    os.makedirs(root / "compounds")
+    write_structure_sdf(root / "compounds" / (monomer + ".sdf"), elem, coords)
+    out = run_single(root, [ monomer ], [ "-opt", "-db", path ], structures=False)
+    assert "water: finished before, the structure is the result of the optimization 0000 in the database" in out
+    assert submitted(root) == [] and not os.path.exists(mydir / "0000")
+
+def test_same_structure():
+    sys.path.insert(0, saptact)
+    import run_calcs as rc
+    a = [ [ 0.0, 0.0, 0.0 ], [ 1.0, 0.0, 0.0 ], [ 0.0, 1.0, 0.0 ] ]
+    b = [ [ 5.0, 5.0, 5.0 ], [ 5.0, 6.0, 5.0 ], [ 4.0, 5.0, 5.0 ] ]
+    assert rc.same_structure([ "O", "H", "H" ], a, [ "O", "H", "H" ], b)
+    assert rc.same_structure([ "O", "H", "H" ], a, [ "o", "h", "h" ], b)
+    assert not rc.same_structure([ "O", "H", "H" ], a, [ "H", "O", "H" ], b)
+    assert not rc.same_structure([ "O", "H" ], a[:2], [ "O", "H", "H" ], b)
+    b[1][1] += 0.002
+    assert not rc.same_structure([ "O", "H", "H" ], a, [ "O", "H", "H" ], b)
+
 def test_single_monomer_structure(root):
     # The structure comes from the sdf file, with the center of mass at
     # the origin
