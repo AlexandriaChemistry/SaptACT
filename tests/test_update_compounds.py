@@ -122,6 +122,27 @@ def test_bonds_changed(root):
     assert "alanine: updated" in update(root, [ "-force" ])
     assert read_atoms(sdf)[6][1] == [ pytest.approx(x, abs=1e-4) for x in atoms[6][1] ]
 
+def test_poor_original_structure(root):
+    # The B-C bonds in the file are 1.14 Angstrom, which puts carbons 2
+    # and 4 at 1.91 Angstrom, close enough to look bonded. Only the bond
+    # table counts, so an optimized structure with normal B-C bonds,
+    # every methyl group moved outwards, is no change of the bonds.
+    sdf   = root / "COMPOUNDS" / "trimethylborane.sdf"
+    atoms = read_atoms(sdf)
+    boron = atoms[0][1]
+    # The atoms of every methyl group, carbon first, from the bond table
+    methyl = [ [ 1, 10, 11, 12 ], [ 2, 7, 8, 9 ], [ 3, 4, 5, 6 ] ]
+    for members in methyl:
+        bc     = [ atoms[members[0]][1][k] - boron[k] for k in range(3) ]
+        length = sum([ x*x for x in bc ])**0.5
+        shift  = [ x*(1.58 - length)/length for x in bc ]
+        for i in members:
+            atoms[i] = ( atoms[i][0], [ atoms[i][1][k] + shift[k] for k in range(3) ] )
+    write_xyz(root, "trimethylborane", "0000", -183.0, atoms)
+    stdout = update(root)
+    assert "trimethylborane: updated" in stdout and "the bonds changed" not in stdout
+    assert read_atoms(sdf) == [ ( elem, [ pytest.approx(x, abs=1e-4) for x in xyz ] ) for elem, xyz in atoms ]
+
 def test_other_stereoisomer(root):
     pytest.importorskip("rdkit")
     sdf      = root / "COMPOUNDS" / "alanine.sdf"

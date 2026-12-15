@@ -17,7 +17,9 @@ is the final energy of the optimization, in Hartree. The atoms, their
 order, the bonds and all else stay as they are, therefore a compound is
 left alone if its atoms differ from those in the file, if bonds formed
 or broke during the optimization, or if the optimized structure is
-another stereoisomer. The last check needs RDKit and is left out, with a
+another stereoisomer. The bonds of the optimized structure follow from
+the distances between the atoms and are compared with the bond table of
+the file. The stereochemistry check needs RDKit and is left out, with a
 message, if that is not installed.'''
 
 import argparse, json, math, os, sys
@@ -147,6 +149,17 @@ def bonded_pairs(elem:list, coords:list)->set:
                 pairs.add(( i, j ))
     return pairs
 
+def table_bonds(lines:list, natom:int)->set:
+    '''The pairs of atoms, counted from 0, in the lines of the bond table
+    of a V2000 sdf file. Raises ValueError if a line cannot be read.'''
+    pairs = set()
+    for line in lines:
+        i, j = int(line[0:3]) - 1, int(line[3:6]) - 1
+        if not ( 0 <= i < natom and 0 <= j < natom ) or i == j:
+            raise ValueError("bond %d-%d" % ( i+1, j+1 ))
+        pairs.add(( min(i, j), max(i, j) ))
+    return pairs
+
 def pair_names(elem:list, pairs)->str:
     return ", ".join([ "%s%d-%s%d" % ( elem[i], i+1, elem[j], j+1 ) for i, j in sorted(pairs) ])
 
@@ -193,22 +206,27 @@ def update_sdf(path:str, structure:dict, method:str, basis:str, force:bool, dryr
         nbond = int(lines[3][3:6])
         # Fixed columns, coordinates may run into each other
         oldelem   = [ line[31:34].strip() for line in lines[4:4+natom] ]
-        oldcoords = [ [ float(line[0:10]), float(line[10:20]), float(line[20:30]) ]
-                      for line in lines[4:4+natom] ]
     except ValueError:
         return False, "cannot read the atoms in the file"
+    try:
+        oldbonds = table_bonds(lines[4+natom:4+natom+nbond], natom)
+    except ValueError:
+        return False, "cannot read the bonds in the file"
     elem   = structure["elem"]
     coords = structure["coords"]
     if len(oldelem) != natom or [ e.capitalize() for e in oldelem ] != [ e.capitalize() for e in elem ]:
         return False, ( "the atoms %s differ from %s in the file" % ( " ".join(elem), " ".join(oldelem) ) )
     if not force:
-        old    = bonded_pairs(oldelem, oldcoords)
+        # The bonds of the file against those that follow from the
+        # distances in the optimized structure. The old coordinates are
+        # not used: they may be poor enough to suggest bonds that are not
+        # there.
         new    = bonded_pairs(elem, coords)
         change = []
-        if len(old - new) > 0:
-            change.append("broken: " + pair_names(oldelem, old - new))
-        if len(new - old) > 0:
-            change.append("formed: " + pair_names(oldelem, new - old))
+        if len(oldbonds - new) > 0:
+            change.append("broken: " + pair_names(oldelem, oldbonds - new))
+        if len(new - oldbonds) > 0:
+            change.append("formed: " + pair_names(oldelem, new - oldbonds))
         if len(change) > 0:
             return False, "the bonds changed (%s), use -force if this is correct" % "; ".join(change)
 
@@ -289,7 +307,7 @@ def parse_args():
     parser.add_argument("-compounds", "--compounds", help="The directory with the structures to update, compound.sdf, for instance share/COMPOUNDS in your copy of the ACT-utilities repository", type=str, required=True)
     parser.add_argument("-monomers", "--monomers", help="Selection file with the compounds to update, one per line. Default is all compounds that have an optimized structure", type=str, default=None)
     parser.add_argument("-db", "--db", nargs="+", help="Results database(s) or manifest(s) of results_db.py to take optimized structures from, next to those in the directories", type=str, default=None)
-    parser.add_argument("-force", "--force", help="Update a structure also if bonds formed or broke during the optimization, judged from the distances between the atoms, or if it is another stereoisomer", action="store_true")
+    parser.add_argument("-force", "--force", help="Update a structure also if bonds formed or broke during the optimization, judged from the distances between the atoms against the bond table of the file, or if it is another stereoisomer", action="store_true")
     parser.add_argument("-dryrun", "--dryrun", help="Print what would be done without changing any file", action="store_true")
     return parser.parse_args()
 
