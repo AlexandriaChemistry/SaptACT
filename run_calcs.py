@@ -445,6 +445,23 @@ def script_geometry(script:str)->list:
     except OSError:
         return None
 
+def same_structure(elem1:list, coords1:list, elem2:list, coords2:list,
+                   toler:float=1e-3)->bool:
+    '''Whether two structures have the same atoms in the same order and
+    the same distances between all atoms, within toler (Angstrom). The
+    distances do not change when Psi4 moves or rotates a molecule, and
+    the tolerance allows for the coordinates of sdf files, which are
+    rounded to 0.0001 Angstrom.'''
+    if len(elem1) != len(elem2) or len(coords1) != len(elem1) or len(coords2) != len(elem2):
+        return False
+    if [ e.lower() for e in elem1 ] != [ e.lower() for e in elem2 ]:
+        return False
+    for i in range(len(elem1)):
+        for j in range(i+1, len(elem1)):
+            if abs(math.dist(coords1[i], coords1[j]) - math.dist(coords2[i], coords2[j])) > toler:
+                return False
+    return True
+
 def text_geometry(text:str)->list:
     '''The lines of the geometry in the text of a job script of a
     monomer, or None.'''
@@ -1629,6 +1646,14 @@ while (table[ib][0]-table[ia][0]) > toler:
                 if old is None or old == geometry:
                     print("%s: finished before, %s is in the database" % ( monomer, name ))
                     return
+        if self.optimize:
+            # The structure may be the result of an optimization, put
+            # into the compounds directory by update_compounds.py
+            where = self.optimization_result(monomer, label1, xyz1)
+            if where is not None:
+                print("%s: finished before, the structure is the result of the optimization %s" %
+                      ( monomer, where ))
+                return
         jobname = self.monomer_jobname(monomer)
         for name in index_dirs():
             old = script_geometry(os.path.join(name, name + ".py"))
@@ -1667,6 +1692,47 @@ while (table[ib][0]-table[ia][0]) > toler:
         if self.run_one_job(myjob) and not self.dryrun:
             print("%s: submitted %s" % ( monomer, my_idir ))
         os.chdir("..")
+
+    def optimization_result(self, monomer:str, label1:list, xyz1:list):
+        '''The optimization of monomer, in the current directory (the one
+        of the monomer) or in a results database (-db), of which the
+        optimized structure is this one (elements label1, coordinates
+        xyz1), or None. The optimized structure is read from
+        index-output.xyz, or else from results.json.'''
+        from update_compounds import read_output_xyz, read_results
+        readers = { "xyz": read_output_xyz, "results": read_results }
+        for name in index_dirs():
+            for kind, filename in [ ( "xyz", name + "-output.xyz" ), ( "results", "results.json" ) ]:
+                path = os.path.join(name, filename)
+                if not os.path.isfile(path):
+                    continue
+                with open(path, "r") as inf:
+                    structure = readers[kind](inf.read())
+                if structure is not None:
+                    if same_structure(structure[1], structure[2], label1, xyz1):
+                        return name
+                    break
+        if not self.databases:
+            return None
+        import results_db as rdb
+        basis = self.basis + ("-fc" if self.frozen_core else "")
+        for path, con, dicts in self.databases:
+            try:
+                rows = con.execute("SELECT id, idx FROM calc WHERE method = ? AND basis = ? AND calctype = ? AND system = ?",
+                                   ( self.method, basis, self.scandir, monomer )).fetchall()
+                for calc_id, index in rows:
+                    for kind in [ "xyz", "results" ]:
+                        name, content = rdb.read_file(con, dicts, calc_id, kind)
+                        if content is None:
+                            continue
+                        structure = readers[kind](content.decode("utf-8", "replace"))
+                        if structure is not None:
+                            if same_structure(structure[1], structure[2], label1, xyz1):
+                                return "%s in the database" % index
+                            break
+            except (rdb.DBError, sqlite3.Error) as err:
+                sys.exit("Cannot read the calculations of %s from %s: %s" % ( monomer, path, str(err) ))
+        return None
 
     def may_retry(self, monomer:str, name:str)->bool:
         '''Whether to run again the calculation in directory name, of
