@@ -143,6 +143,53 @@ def test_poor_original_structure(root):
     assert "trimethylborane: updated" in stdout and "the bonds changed" not in stdout
     assert read_atoms(sdf) == [ ( elem, [ pytest.approx(x, abs=1e-4) for x in xyz ] ) for elem, xyz in atoms ]
 
+# MP2/aug-cc-pvtz structures, in the atom order of the files in tests/compounds
+mp2 = {
+    # The iodines are 3.56 Angstrom apart, less than 1.3 times the sum of
+    # the radii, but the angle at the carbon is 115 degrees
+    "diiodomethane": [ ( "I", [ 1.78089691, 0.0, -0.06408710 ] ), ( "C", [ 0.0, 0.0, 1.07308500 ] ),
+                       ( "H", [ 0.0, 0.89029565, 1.68127377 ] ), ( "H", [ 0.0, -0.89029565, 1.68127377 ] ),
+                       ( "I", [ -1.78089691, 0.0, -0.06408710 ] ) ],
+    # Sulfur and carbon 4 across the four-membered ring, angles of 85 and 94 degrees
+    "4H-thiazete": [ ( "S", [ 0.92009314, 0.27687936, -0.00004038 ] ), ( "N", [ -0.71752927, 0.92003512, 0.00008574 ] ),
+                     ( "C", [ -0.14370291, -1.21801572, -0.00006294 ] ), ( "C", [ -1.26750516, -0.25284225, 0.00008672 ] ),
+                     ( "H", [ -0.04003702, -1.82237120, 0.89521756 ] ), ( "H", [ -0.04015466, -1.82214167, -0.89558216 ] ),
+                     ( "H", [ -2.33607207, -0.40919756, 0.00017118 ] ) ],
+    # O-F bonds of 1.62 Angstrom, 1.31 times the sum of the radii
+    "perfluoroperoxide": [ ( "O", [ -0.52275591, -0.25190190, 0.58771429 ] ), ( "O", [ 0.52275591, 0.25190190, 0.58771429 ] ),
+                           ( "F", [ 0.57252729, 1.45063990, -0.49480158 ] ), ( "F", [ -0.57252729, -1.45063990, -0.49480158 ] ) ],
+    # Two hydrogens moved to bridges between the borons, B-B-H angles of 57 degrees
+    "boranylborane": [ ( "B", [ -0.72791958, -0.00087843, -0.06115538 ] ), ( "B", [ 0.72785440, 0.00079727, -0.06207401 ] ),
+                       ( "H", [ -1.88688342, -0.00200563, 0.06330821 ] ), ( "H", [ 1.88686920, 0.00236959, 0.06117100 ] ),
+                       ( "H", [ -0.00066860, 0.89095084, 0.61095403 ] ), ( "H", [ 0.00139487, -0.89042826, 0.61070326 ] ) ],
+    # The S-N bond broke: 2.44 Angstrom, 1.38 times the sum of the radii
+    "sulfinyl-nitrite": [ ( "S", [ -1.02026181, 0.01224537, 0.45360382 ] ), ( "O", [ -0.29194712, -1.10118304, -0.31315109 ] ),
+                          ( "O", [ 1.45703067, 0.07696357, -0.50996245 ] ), ( "N", [ 1.10643489, 1.08264539, -0.05737458 ] ),
+                          ( "H", [ -1.49730185, 0.82398206, -0.52945927 ] ) ] }
+
+def write_mp2(root, compound:str):
+    # Moved by 1 Angstrom, as some files have the structure already
+    atoms = [ ( elem, [ xyz[0] + 1.0, xyz[1], xyz[2] ] ) for elem, xyz in mp2[compound] ]
+    write_xyz(root, compound, "0000", -100.0, atoms)
+    return atoms
+
+@pytest.mark.parametrize("compound", [ "diiodomethane", "4H-thiazete", "perfluoroperoxide" ])
+def test_no_bond_change(root, compound):
+    atoms  = write_mp2(root, compound)
+    stdout = update(root)
+    assert "%s: updated" % compound in stdout and "the bonds changed" not in stdout
+    assert read_atoms(root / "COMPOUNDS" / ( compound + ".sdf" )) == [ ( elem, [ pytest.approx(x, abs=1e-4) for x in xyz ] ) for elem, xyz in atoms ]
+
+@pytest.mark.parametrize("compound, change", [ ( "boranylborane", "formed: B1-H6, B2-H5" ),
+                                               ( "sulfinyl-nitrite", "broken: S1-N4" ) ])
+def test_bond_change(root, compound, change):
+    sdf      = root / "COMPOUNDS" / ( compound + ".sdf" )
+    original = read_text(sdf)
+    write_mp2(root, compound)
+    stdout   = update(root)
+    assert "%s: the bonds changed (%s), use -force if this is correct" % ( compound, change ) in stdout
+    assert read_text(sdf) == original
+
 def test_other_stereoisomer(root):
     pytest.importorskip("rdkit")
     sdf      = root / "COMPOUNDS" / "alanine.sdf"
