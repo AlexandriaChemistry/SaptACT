@@ -232,9 +232,10 @@ A molprop file for the Alexandria Chemistry Toolkit can be written directly from
 ```
 The calculations are selected with the flags above, and all selected levels of theory go to the one file.
 The bonds in the compounds are taken from reference structures, one file *name.sdf* for each compound,
-in the directory given by the -compounds flag (default *COMPOUNDS*); these are not in the database. For a
-compound without a reference structure the bonds are determined from the coordinates of the calculations
-instead, which is noted in the log file (-g, default *molprop.log*). See `./results_db.py molprop -h` for the
+in the directory given by the -compounds flag (default the directory *COMPOUNDS* of ACT-utilities); these
+are not in the database. For a compound without a reference structure the bonds are determined from the
+coordinates of the calculations instead, which is noted in the log file (-g, default *molprop.log*). That
+fails or gives wrong bond orders for some compounds, like strained rings and hypervalent compounds. See `./results_db.py molprop -h` for the
 other flags, like -dEmax, -rmax, -rmin, -dimsel, -deltaHF and -se. If the program *alexandria* is found, the
 file is processed by `alexandria edit_mp`.
 

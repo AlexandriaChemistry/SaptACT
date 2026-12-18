@@ -1426,16 +1426,35 @@ def molprop_modules():
         raise DBError("Writing molprop files needs the Python modules of ACT-utilities and RDKit (%s)" % str(err))
     return molprop_writer, molprops, Molecules
 
+def default_compounds()->str:
+    '''The directory COMPOUNDS of ACT-utilities, with the reference
+    structures of the compounds in alexandria.json.'''
+    try:
+        from actutils import actdata
+    except ImportError as err:
+        raise DBError("The reference structures of the compounds are in ACT-utilities, but its Python modules cannot be used (%s)" % str(err))
+    return os.path.join(actdata(), "COMPOUNDS")
+
 def write_molprop_sources(sources:list, output:str, logfn:str, options:dict)->bool:
     '''Write a molprop file for the calculations in sources, a list of
     ( method, basis, source ), with the code of molprop_writer.py. The
     options are compounds, deltaEmax, rmax, rmin, deltaHF, skipESP,
-    reference, dimerselection and verbose. Returns whether the file was
-    processed by alexandria edit_mp.'''
+    reference, dimerselection and verbose. Without compounds the
+    directory COMPOUNDS of ACT-utilities is used; it has to exist.
+    Returns whether the file was processed by alexandria edit_mp.'''
     mw, molprops, Molecules = molprop_modules()
+    compounds = options.get("compounds")
+    if not compounds:
+        compounds = default_compounds()
+    compounds = os.path.abspath(compounds)
+    if not os.path.isdir(compounds):
+        # Without the reference structures the bonds of all compounds
+        # would be determined from the coordinates, which fails or gives
+        # wrong bond orders for some
+        raise DBError("No directory %s with the reference structures of the compounds" % compounds)
     args = argparse.Namespace(method=None, basis=None, selection=None, json=False, forceMax=1,
                               dimerselection=options.get("dimerselection"),
-                              compounds=os.path.abspath(options.get("compounds", "COMPOUNDS")),
+                              compounds=compounds,
                               deltaEmax=options.get("deltaEmax", 0.02),
                               rmax=options.get("rmax", 6), rmin=options.get("rmin", 1.5),
                               deltaHF=options.get("deltaHF", False),
@@ -2073,8 +2092,7 @@ def parse_args():
     rmin = 1.5
     p.add_argument("-rmin", "--rmin", help="Shortest distance in Angstrom between the compounds in a dimer to include. Default "+str(rmin), type=float, default=rmin)
     p.add_argument("-dimsel", "--dimerselection", help="Extract dimer interactions based on particular calculations of compounds in a file, according to 'dimer 0xxx'. Please provide file name with this flag", type=str, default=None)
-    compounds = "COMPOUNDS"
-    p.add_argument("-compounds", "--compounds", help="Directory with reference structures, name.sdf for each compound, from which the bonds are taken. For compounds without a file there the bonds are determined from the coordinates of the calculations. Default "+compounds, type=str, default=compounds)
+    p.add_argument("-compounds", "--compounds", help="Directory with reference structures, name.sdf for each compound, from which the bonds are taken. For compounds without a file there the bonds are determined from the coordinates of the calculations, which fails or gives wrong bond orders for some, like strained rings and hypervalent compounds. Default the directory COMPOUNDS of ACT-utilities", type=str, default=None)
     p.add_argument("-deltaHF", "--deltaHF", help="Move the HF and MP2 correction from Induction to a specific InductionCorrrection", action="store_true")
     p.add_argument("-se", "--skipESP", help="Do not write ESP data to make smaller files", action="store_true")
     ref = "Spoel2026a"
