@@ -223,36 +223,49 @@ class Psi4Reader:
         return readOK
 
     def read_electrostatics(self):
-        # Interpret the lines in order
+        '''The dipole and the traceless quadrupole of the last block of
+        multipole moments in the log file that has them. Psi4 prints a
+        block for each density, for MP2 the SCF one first, as lines like
+          Dipole X     :   electronic   nuclear   total
+        in atomic units. The total is used, also when the electronic or
+        the nuclear part is zero, as the nuclear part of a component of
+        a molecule in a symmetry plane is.'''
+        dipole     = "Dipole"
+        quad       = "Quadrupole"
+        components = { dipole: [ "X", "Y", "Z" ],
+                       "Traceless": [ "XX", "YY", "ZZ" ],
+                       quad: [ "XY", "XZ", "YZ" ] }
+        found = {}
+        block = None
         for myline in self.logLines:
-            line = myline.strip()
+            line  = myline.strip()
+            if line.startswith("Multipole Moments"):
+                block = {}
+                continue
             words = line.split()
-            # Check that both nuclear and electronic dipole contributions are present
-            if line.startswith("Dipole") and len(words) == 6:
-                if ((float(words[3]) != 0.0 and float(words[4]) != 0.0) or
-                    (float(words[3]) == 0.0 and float(words[4]) == 0.0)):
-                    if not words[0] in self.mydict:
-                        self.mydict[words[0]] = { "unit": "Debye" }
-                    self.mydict[words[0]][words[1]] = float(words[5])*au2Debye
-            elif line.startswith("Traceless") and len(words) == 6:
-                if ((float(words[3]) != 0.0 and float(words[4]) != 0.0) or
-                    (float(words[3]) == 0.0 and float(words[4]) == 0.0)):
-                    quad = "Quadrupole"
-                    if not quad in self.mydict:
-                        self.mydict[quad] = { "unit": "Debye-Angstrom" }
-                    # Psi4 only prints traceless XX/YY/ZZ explicitly. Those are the
-                    # diagonal elements we want to keep in results.json.
-                    self.mydict[quad][words[1]] = float(words[5])*1.5*au2DebAng
-            elif line.startswith("Quadrupole") and len(words) == 6 and words[1] in [ "XY", "XZ", "YZ" ]:
-                if ((float(words[3]) != 0.0 and float(words[4]) != 0.0) or
-                    (float(words[3]) == 0.0 and float(words[4]) == 0.0)):
-                    quad = "Quadrupole"
-                    if not quad in self.mydict:
-                        self.mydict[quad] = { "unit": "Debye-Angstrom" }
-                    # Off-diagonal elements are identical for raw and traceless
-                    # quadrupoles, so Psi4's Quadrupole XY/XZ/YZ lines provide the
-                    # full traceless tensor together with the Traceless XX/YY/ZZ lines.
-                    self.mydict[quad][words[1]] = float(words[5])*1.5*au2DebAng
+            if (block is None or len(words) != 6 or words[2] != ":" or
+                not words[0] in components or not words[1] in components[words[0]]):
+                continue
+            try:
+                total = float(words[5])
+            except ValueError:
+                continue
+            if words[0] == dipole:
+                if not dipole in block:
+                    block[dipole] = { "unit": "Debye" }
+                    found[dipole] = block[dipole]
+                block[dipole][words[1]] = total*au2Debye
+            else:
+                if not quad in block:
+                    block[quad] = { "unit": "Debye-Angstrom" }
+                    found[quad] = block[quad]
+                # Psi4 prints the traceless diagonal elements as
+                # Traceless XX/YY/ZZ, the off-diagonal elements are the
+                # same for the traceless and the raw quadrupole. The
+                # factor 1.5 gives the Buckingham quadrupole.
+                block[quad][words[1]] = total*1.5*au2DebAng
+        for key, value in found.items():
+            self.mydict[key] = value
 
     def add_mol(self, compound:str, monoq:dict, atoms:list):
         self.mydict["mols"].append({ "compound": compound,

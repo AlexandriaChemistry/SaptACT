@@ -190,6 +190,58 @@ def test_sapt_level_for_any_basis_set(tree):
     assert results is not None
     assert results["energies"] == reference(os.path.join(sapt, "0201"))["energies"]
 
+def test_multipoles_of_the_last_block():
+    # Formaldehyde, from MP2-aug-cc-pvtz/monomer-esp/formaldehyde/0001 on
+    # dardel: of the components with a nuclear part of exactly zero the
+    # electronic part is not, the MP2 block follows the SCF one
+    lines = """Properties computed using the SCF density matrix
+ Multipole Moments:
+     Multipole            Electronic (a.u.)      Nuclear  (a.u.)        Total (a.u.)
+ Dipole X            :          1.0784143           -2.2104277           -1.1320134
+ Dipole Y            :         -0.0000218            0.0000993            0.0000775
+ Dipole Z            :         -0.0000067            0.0000000           -0.0000067
+Properties computed using the MP2 density matrix
+ Multipole Moments:
+     Multipole            Electronic (a.u.)      Nuclear  (a.u.)        Total (a.u.)
+ Dipole X            :          1.2698978           -2.2104277           -0.9405299
+ Dipole Y            :         -0.0000374            0.0000993            0.0000619
+ Dipole Z            :         -0.0000054            0.0000000           -0.0000054
+ Quadrupole XX       :        -37.1411968           28.2411519           -8.9000449
+ Quadrupole XY       :          0.0019707           -0.0019465            0.0000242
+ Quadrupole XZ       :          0.0000429            0.0000000            0.0000429
+ Quadrupole YY       :         -9.1852662            0.4203485           -8.7649177
+ Quadrupole YZ       :          1.5477868           -1.5595859           -0.0117991
+ Quadrupole ZZ       :        -14.5107313            5.7864107           -8.7243206
+ Traceless XX        :        -16.8621321           16.7585149           -0.1036172
+ Traceless YY        :         11.0937986          -11.0622886            0.0315100
+ Traceless ZZ        :          5.7683335           -5.6962263            0.0721071
+ Dipole X : not a number here
+""".split("\n")
+    reader = p4r.Psi4Reader("MP2-aug-cc-pvtz", "0001", "formaldehyde")
+    reader.set_log(lines, "formaldehyde.log")
+    reader.read_electrostatics()
+    dipole = reader.mydict["Dipole"]
+    assert dipole.pop("unit") == "Debye"
+    assert dipole == pytest.approx({ "X": -0.9405299*p4r.au2Debye, "Y": 0.0000619*p4r.au2Debye,
+                                     "Z": -0.0000054*p4r.au2Debye }, rel=1e-12)
+    quad   = reader.mydict["Quadrupole"]
+    factor = 1.5*p4r.au2DebAng
+    assert quad.pop("unit") == "Debye-Angstrom"
+    assert quad == pytest.approx({ "XX": -0.1036172*factor, "YY": 0.0315100*factor, "ZZ": 0.0721071*factor,
+                                   "XY": 0.0000242*factor, "XZ": 0.0000429*factor, "YZ": -0.0117991*factor },
+                                 rel=1e-12)
+    # Only the SCF block: its dipole, no quadrupole
+    reader = p4r.Psi4Reader("MP2-aug-cc-pvtz", "0001", "formaldehyde")
+    reader.set_log(lines[:6], "formaldehyde.log")
+    reader.read_electrostatics()
+    assert reader.mydict["Dipole"]["Z"] == pytest.approx(-0.0000067*p4r.au2Debye, rel=1e-12)
+    assert not "Quadrupole" in reader.mydict
+    # Lines outside a block of multipole moments do not count
+    reader = p4r.Psi4Reader("MP2-aug-cc-pvtz", "0001", "formaldehyde")
+    reader.set_log(lines[3:6], "formaldehyde.log")
+    reader.read_electrostatics()
+    assert not "Dipole" in reader.mydict
+
 # ----------------------------------------------------------------------
 # create
 # ----------------------------------------------------------------------
@@ -647,6 +699,80 @@ def test_verify_detects_damage(tree, db):
     # A calculation is gone but its files are not
     problems = damage("DELETE FROM calc WHERE id = 5")
     assert len(problems) > 0
+
+def replace_stored_results(path:str, calc_id:int, results:dict):
+    '''Store other results for a calculation, as an older reader made.'''
+    con = rdb.open_db(path, readonly=False)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM file WHERE calc_id = ? AND kind = 'results'", ( calc_id, ))
+        rdb.Writer(con, rdb.Zstd(), rdb.default_level).insert_file(calc_id, "results", rdb.results_json,
+                                                                    p4r.json_text(results).encode("utf-8"))
+        con.execute("COMMIT")
+    finally:
+        con.close()
+
+def stored_results(path:str, calc_id:int)->dict:
+    con = rdb.open_db(path)
+    try:
+        name, content = rdb.read_file(con, rdb.Dictionaries(con, rdb.Zstd()), calc_id, "results")
+    finally:
+        con.close()
+    return json.loads(content.decode("utf-8"))
+
+def test_reread(tree, db):
+    add_all(db, tree)
+    reldir = os.path.join("HF-aug-cc-pvtz", "monomer-esp", "water", "0000")
+    con    = rdb.open_db(db)
+    calc_id = con.execute("SELECT id FROM calc WHERE calctype = 'monomer-esp' AND system = 'water'").fetchone()[0]
+    con.close()
+    # What the reader made before the multipoles were read correctly
+    old = reference(reldir)
+    del old["Dipole"]
+    del old["Quadrupole"]["XZ"]
+    replace_stored_results(db, calc_id, old)
+    sel = { "method": None, "basis": None, "type": None, "system": None, "index": None, "systems": None }
+
+    def reread(dry_run:bool=False, ncore:int=1)->dict:
+        con = rdb.open_db(db, readonly=dry_run)
+        try:
+            return rdb.reread_calcs(con, sel, monoq=monoq, ncore=ncore, dry_run=dry_run)
+        finally:
+            con.close()
+
+    summary = reread(dry_run=True)
+    assert summary["read"] == ncalc and summary["replaced"] == 1
+    assert summary["skipped"] == [] and summary["energies"] == []
+    assert stored_results(db, calc_id) == old
+    summary = reread(ncore=2)
+    assert summary["read"] == ncalc and summary["replaced"] == 1
+    assert stored_results(db, calc_id) == reference(reldir)
+    con = rdb.open_db(db)
+    assert rdb.verify_db(con) == []
+    con.close()
+    assert reread()["replaced"] == 0
+    # Results whose energies differ are kept
+    other = reference(reldir)
+    other["energies"]["energy"] += 1.0
+    replace_stored_results(db, calc_id, other)
+    summary = reread()
+    assert summary["replaced"] == 0
+    assert len(summary["energies"]) == 1 and "monomer-esp/water/0000" in summary["energies"][0][0]
+    assert stored_results(db, calc_id) == other
+    # Without a log file
+    con = rdb.open_db(db, readonly=False)
+    con.execute("DELETE FROM file WHERE calc_id = ? AND kind = 'log'", ( calc_id, ))
+    con.close()
+    summary = reread()
+    assert summary["read"] == ncalc - 1
+    assert len(summary["skipped"]) == 1 and summary["skipped"][0][1] == "no log file"
+
+def test_command_line_reread(tree, db, tmp_path):
+    # The compounds come from alexandria.json of ACT-utilities
+    pytest.importorskip("mol_csv_api")
+    add_all(db, tree)
+    out = run_script([ "reread", db, "-type", "monomer-esp", "-dry_run" ], str(tmp_path))
+    assert "Read 1 log files, the results of 0 differ" in out.stdout
 
 # ----------------------------------------------------------------------
 # The command line
@@ -1256,6 +1382,43 @@ def test_molprop_incomplete_dipole(tree, db, tmp_path, monkeypatch):
     with open(os.path.join(work, "out.log"), "r") as inf:
         assert "Incomplete dipole" in inf.read()
     assert b"water" in read_bytes(os.path.join(work, "out.xml"))
+
+def test_molprop_quadrupole(tree, db, tmp_path, monkeypatch):
+    need_molprop_modules()
+    # All elements of the quadrupole are written, a quadrupole without
+    # off-diagonal elements, as the reader left them out before, not at all
+    reldir = os.path.join("MP2-aug-cc-pvtz", "monomer-sp", "water", "0401")
+    work   = str(tmp_path / "work")
+    os.makedirs(work)
+    monkeypatch.chdir(work)
+    quad   = { "XX": -2.0, "YY": 2.5, "ZZ": -0.5, "XY": 0.25, "XZ": -0.125, "YZ": 0.75, "unit": "Debye-Angstrom" }
+    for change, written in [ ( lambda q: q, True ),
+                             ( lambda q: { k: v for k, v in q.items() if k != "XZ" }, False ) ]:
+        full = str(tmp_path / "full")
+        shutil.rmtree(full, ignore_errors=True)
+        shutil.copytree(data, full)
+        path = os.path.join(full, reldir, "results.json")
+        with open(path, "r") as inf:
+            results = json.load(inf)
+        results["Quadrupole"] = change(dict(quad))
+        with open(path, "w") as outf:
+            json.dump(results, outf)
+        output = os.path.join(work, "out.xml")
+        logfn  = os.path.join(work, "out.log")
+        directory_molprop(full, "MP2", "aug-cc-pvtz", output, logfn, { "compounds": compounds })
+        xml = read_bytes(output).decode()
+        with open(logfn, "r") as inf:
+            log = inf.read()
+        if written:
+            assert "Incomplete quadrupole" not in log
+            block = xml[xml.index("<quadrupole"):xml.index("</quadrupole>")]
+            for elem, value in [ ( "xx", -2.0 ), ( "yy", 2.5 ), ( "zz", -0.5 ),
+                                 ( "xy", 0.25 ), ( "xz", -0.125 ), ( "yz", 0.75 ) ]:
+                start = block.index("<%s>" % elem) + len(elem) + 2
+                assert float(block[start:block.index("</%s>" % elem)]) == pytest.approx(value), elem
+        else:
+            assert "Incomplete quadrupole" in log
+            assert "<quadrupole" not in xml
 
 def test_molprop_reference_mismatch(tree, db, tmp_path, monkeypatch):
     need_molprop_modules()

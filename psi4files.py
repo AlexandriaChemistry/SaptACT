@@ -147,7 +147,7 @@ class Psi4Files:
                 average = str((alp["XX"]+alp["YY"]+alp["ZZ"])/3.0)
                 myexp.add_polarisability(mytype, "Angstrom3", temperature, average, 0,
                                          str(alp["XX"]), str(alp["YY"]), str(alp["ZZ"]),
-                                         str(alp["XY"]), str(alp["XY"]), str(alp["YZ"]))
+                                         str(alp["XY"]), str(alp["XZ"]), str(alp["YZ"]))
         if "Dipole" in mydict:
             dip = mydict["Dipole"]
             if None == dip:
@@ -162,12 +162,16 @@ class Psi4Files:
             quad = mydict["Quadrupole"]
             if None == quad:
                 logf.write("Empty quadrupole in %s/%s\n" % ( self.where, self.dataFile ))
-            elif not all(k in quad for k in [ "XX", "YY", "ZZ" ]):
+            elif not all(k in quad for k in [ "XX", "YY", "ZZ", "XY", "XZ", "YZ" ]):
+                # Results made before the reader kept the off-diagonal
+                # elements, and each zero, are left out: a diagonal
+                # quadrupole would be wrong for most molecules
                 logf.write("Incomplete quadrupole in %s/%s\n" % ( self.where, self.dataFile ))
             else:
                 quad_trace = (quad["XX"]+quad["YY"]+quad["ZZ"])/3.0
                 myexp.add_quadrupole(mytype, "B", temperature,
-                                     str(quad["XX"]-quad_trace), str(quad["YY"]-quad_trace), str(quad["ZZ"]-quad_trace), 0, 0, 0)
+                                     str(quad["XX"]-quad_trace), str(quad["YY"]-quad_trace), str(quad["ZZ"]-quad_trace),
+                                     str(quad["XY"]), str(quad["XZ"]), str(quad["YZ"]))
         freq = "frequencies"
         inten = "intensities"
         if freq in mydict and inten in mydict:
