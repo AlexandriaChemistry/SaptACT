@@ -741,6 +741,112 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
             pool.join()
     return summary
 
+def reread_log(job:dict)->dict:
+    '''Interpret the stored log file of a calculation again, see
+    reread_calcs. This is run in parallel.'''
+    results, msgs = p4r.read_psi4_log(job["name"], job["lot"], job["calc"], job["compounds"],
+                                     job["monoq"], job["index"], job["system"],
+                                     lines=p4r.log_lines(job.pop("log")))
+    job["results"] = results
+    job["msgs"]    = msgs
+    return job
+
+def reread_calcs(con, sel:dict, monoq:dict=None, ncore:int=1, level:int=default_level,
+                 dry_run:bool=False)->dict:
+    '''Interpret the stored log files of the selected calculations again,
+    with the reader of this version, and replace the stored results
+    (results.json) that differ, in one transaction. A calculation whose
+    energies would change keeps its results; it is listed under
+    "energies", since the energies table would then have to change too.
+    With dry_run nothing is written.
+
+    Returns a dictionary with the number of calculations that were read
+    ("read"), whose results were replaced or, with dry_run, differ
+    ("replaced"), and lists of ( calculation, reason ) for those that
+    were skipped ("skipped") or kept because of the energies
+    ("energies").'''
+    if monoq is None:
+        try:
+            monoq = p4r.get_monoq()
+        except ImportError as err:
+            raise DBError("Reading log files needs the Python modules of ACT-utilities (%s)" % str(err))
+    summary = { "read": 0, "replaced": 0, "skipped": [], "energies": [] }
+    zs      = Zstd()
+    dicts   = Dictionaries(con, zs)
+    calcs   = select_calcs(con, sel)
+
+    def batches(size:int):
+        # The log files are read from the database here, in the main
+        # thread: a connection cannot be used by the thread that feeds
+        # a pool
+        batch = []
+        for calc_id, method, basis, calctype, system, index, jobtype, natom, added in calcs:
+            label     = "%s-%s/%s/%s/%s" % ( method, basis, calctype, system, index )
+            compounds = system.split("#")
+            missing   = [ cc for cc in compounds if not cc in monoq ]
+            if len(missing) > 0:
+                summary["skipped"].append(( label, "compound not in %s: %s" % ( p4r.monoq_data, ", ".join(missing) ) ))
+                continue
+            name, log = read_file(con, dicts, calc_id, "log")
+            if log is None:
+                summary["skipped"].append(( label, "no log file" ))
+                continue
+            batch.append({ "id": calc_id, "label": label, "name": name, "log": log,
+                           "lot": method + "-" + basis, "calc": calctype.split("-")[-1],
+                           "system": system, "index": index, "compounds": compounds,
+                           "monoq": { cc: monoq[cc] for cc in compounds } })
+            if len(batch) == size:
+                yield batch
+                batch = []
+        if len(batch) > 0:
+            yield batch
+
+    nworker = min(ncore, cpu_count(), max(1, len(calcs)))
+    pool    = None
+    if not dry_run:
+        con.execute("BEGIN IMMEDIATE")
+    try:
+        writer = Writer(con, zs, level)
+        if nworker > 1:
+            pool = Pool(nworker)
+        for batch in batches(16*nworker):
+            if pool:
+                done = pool.map(reread_log, batch, chunksize=4)
+            else:
+                done = [ reread_log(job) for job in batch ]
+            for job in done:
+                summary["read"] += 1
+                if job["results"] is None:
+                    reason = "log file not correct or not complete, the stored results are kept"
+                    if len(job["msgs"]) > 0:
+                        reason += " (%s)" % job["msgs"][-1]
+                    summary["skipped"].append(( job["label"], reason ))
+                    continue
+                text = p4r.json_text(job["results"]).encode("utf-8")
+                name, old = read_file(con, dicts, job["id"], "results")
+                if old == text:
+                    continue
+                if old is not None:
+                    oldres = json.loads(old.decode("utf-8"))
+                    if oldres.get(p4r.energies) != job["results"].get(p4r.energies):
+                        summary["energies"].append(( job["label"], "the energies differ, the stored results are kept" ))
+                        continue
+                summary["replaced"] += 1
+                if not dry_run:
+                    con.execute("DELETE FROM file WHERE calc_id = ? AND kind = 'results'", ( job["id"], ))
+                    writer.insert_file(job["id"], "results", results_json, text)
+        if not dry_run:
+            con.execute("COMMIT")
+    except BaseException:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
+    finally:
+        if pool:
+            pool.terminate()
+            pool.join()
+    return summary
+
 # ----------------------------------------------------------------------
 # Selecting calculations
 # ----------------------------------------------------------------------
@@ -1656,6 +1762,34 @@ def cmd_remove(args):
     finally:
         con.close()
 
+def cmd_reread(args):
+    con = open_db(args.database, readonly=args.dry_run)
+    try:
+        summary = reread_calcs(con, get_selection(args), ncore=args.ncore, level=args.level,
+                               dry_run=args.dry_run)
+    finally:
+        con.close()
+    if args.dry_run:
+        print("Read %d log files, the results of %d differ from those in %s, nothing was changed" %
+              ( summary["read"], summary["replaced"], args.database ))
+    else:
+        print("Read %d log files and replaced the results of %d calculations in %s" %
+              ( summary["read"], summary["replaced"], args.database ))
+    problems = summary["skipped"] + summary["energies"]
+    if len(problems) > 0:
+        count = {}
+        for label, reason in problems:
+            # Counted without the message of the reader, if any
+            reason = reason.split(" (")[0]
+            count[reason] = count.get(reason, 0) + 1
+        print("Kept the stored results of:")
+        for reason in sorted(count.keys()):
+            print("  %6d  %s" % ( count[reason], reason ))
+        with open(args.log, "w") as outf:
+            for label, reason in problems:
+                outf.write("%s: %s\n" % ( label, reason ))
+        print("Please check %s for the details" % args.log)
+
 def cmd_molprop(args):
     data = DataSet(args.database, energies=True)
     try:
@@ -1914,6 +2048,17 @@ def parse_args():
     p.add_argument("-yes", "--yes", help="Do not ask for confirmation", action="store_true")
     p.add_argument("-compact", "--compact", help="Rewrite the database file afterwards to make it smaller. Without this the space is reused by calculations that are added later.", action="store_true")
     p.set_defaults(func=cmd_remove)
+
+    p = sub.add_parser("reread", help="Interpret the stored log files again",
+                       description="Interpret the stored log files of the selected calculations again with the reader of this version and replace the stored results (results.json) that differ, for instance after a fix of the reader. The molprop command uses the stored results. A calculation whose log file cannot be interpreted, or whose energies would change, keeps its results; those are listed. Files on disk are not touched.")
+    p.add_argument("database", metavar="DATABASE", help="The database")
+    add_selection_args(p)
+    p.add_argument("-dry_run", "--dry_run", help="Only count the calculations whose results would change", action="store_true")
+    p.add_argument("-level", "--level", help="Compression level of zstd, default %d" % default_level, type=int, default=default_level)
+    p.add_argument("-ncore", "--ncore", help="Number of cores to read log files with, default %d" % default_ncore, type=int, default=default_ncore)
+    defrlog = "reread.log"
+    p.add_argument("-log", "--log", help="File for the details on calculations whose results were kept, default "+defrlog, type=str, default=defrlog)
+    p.set_defaults(func=cmd_reread)
 
     p = sub.add_parser("molprop", help="Write a molprop file for ACT",
                        description="Write an ACT molprop file for the selected calculations. Several levels of theory may be selected at once. The file is processed by alexandria edit_mp if that program is found.")

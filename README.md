@@ -238,6 +238,17 @@ instead, which is noted in the log file (-g, default *molprop.log*). See `./resu
 other flags, like -dEmax, -rmax, -rmin, -dimsel, -deltaHF and -se. If the program *alexandria* is found, the
 file is processed by `alexandria edit_mp`.
 
+The molprop command uses the results that were stored when the calculations were added. After a fix of the
+reader of the log files, the stored log files can be interpreted again:
+```
+./results_db.py reread mydata.db -type monomer-esp -ncore 8
+```
+This replaces the stored results that differ. A calculation whose log file cannot be interpreted, or whose
+energies would change, keeps its results; those are listed in *reread.log*. With -dry_run only the
+calculations whose results would change are counted. Databases made before December 2026 need this for
+correct multipoles: the dipole of a molecule was left out if a component had a nuclear part of exactly zero,
+and the off-diagonal elements of the quadrupole were sometimes left out as well.
+
 To remove calculations from a database:
 ```
 ./results_db.py remove mydata.db -system water#ammonia -index 0261
