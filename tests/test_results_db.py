@@ -1362,6 +1362,35 @@ def test_molprop_selection(tree, db, tmp_path, monkeypatch):
         con.close()
     assert [ f for f in os.listdir(work) if f.startswith("molprop-") ] == []
 
+def test_molprop_compounds_directory(tree, db, tmp_path, monkeypatch):
+    need_molprop_modules()
+    add_all(db, tree)
+    work = str(tmp_path / "work")
+    os.makedirs(work)
+    monkeypatch.chdir(work)
+    output = os.path.join(work, "out.xml")
+    logfn  = os.path.join(work, "out.log")
+    sel    = { "system": [ "water" ] }
+    con    = rdb.open_db(db)
+    try:
+        # A directory that is not there is an error, not a reason to
+        # determine all bonds from the coordinates
+        with pytest.raises(rdb.DBError, match="No directory"):
+            rdb.write_molprop_file(con, "test", sel, output, logfn,
+                                   { "compounds": os.path.join(work, "COMPOUNDS") })
+        assert not os.path.exists(output)
+        # Without a directory that of ACT-utilities
+        import actutils
+        assert rdb.default_compounds() == os.path.join(actutils.actdata(), "COMPOUNDS")
+        # Here the one of the tests
+        monkeypatch.setattr(rdb, "default_compounds", lambda: compounds)
+        summary = rdb.write_molprop_file(con, "test", sel, output, logfn, {})
+        assert summary["calcs"] == 3
+        with open(logfn, "r") as inf:
+            assert "No reference structure" not in inf.read()
+    finally:
+        con.close()
+
 def test_molprop_incomplete_dipole(tree, db, tmp_path, monkeypatch):
     need_molprop_modules()
     # The reader leaves a component of the dipole out in rare cases
