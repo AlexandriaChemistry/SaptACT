@@ -103,6 +103,42 @@ The selection file remains the same, but you have to use a slightly different co
 ./run_calcs.py -v -ncore 32 -hours 48 -method sapt2+ -basis aug-cc-pvdz -dimers sample.dat -user 
 ```
 
+### Dimer structures from a Sobol sequence
+Random orientations cover the relative positions of two molecules unevenly, in particular when there are few.
+With -sobol the structures of a dimer are taken from a
+[Sobol sequence](https://en.wikipedia.org/wiki/Sobol_sequence) instead, which covers the direction of approach, the orientation
+of the second molecule and the distance evenly, and gives the same structures every time:
+```
+./run_calcs.py -ncore 32 -hours 48 -method sapt2+ -basis aug-cc-pvdz -dimers sample.dat -sobol 4096 -select 200 -mindist 0.8 -maxdist 2
+```
+For each dimer this makes 4096 candidate structures (powers of two cover best) from the structures of the two compounds in
+*COMPOUNDS*. The first compound stays where it is. The second one is rotated and moved in the direction of the Sobol point,
+until the relative contact distance has the value of that point, between -mindist and -maxdist, which have to be given.
+The relative contact distance is the smallest distance between an atom of the one and an atom of the other compound, divided
+by the sum of their Van der Waals radii: at 1 the closest two atoms touch and no pair of atoms is closer than that.
+With -select the script computes only that many of the candidates, those that differ most from each other in the distances
+between the atoms of the two compounds (farthest-point sampling). Without it all candidates are computed. There can be at most
+10000 structures per dimer.
+
+The calculations go into *method-basisset/dimer-sobol/compound1#compound2*, in the directories 0000, 0001 and so on, in the
+order in which the structures were selected. Next to them you find
+* *sobol.csv*, a table with the Sobol point, the angles, the relative contact distance and the shift (Angstrom) of each
+  structure. The Sobol point is also the remark of the calculation (*sobol-17*),
+* *sobol.json*, the flags the structures were made with,
+* *compound1#compound2-series.py*, the job that runs the calculations of the dimer one after the other.
+
+Use -chunk to divide the calculations of a dimer over more jobs: with -chunk 50 there is a job for every 50 directories
+(*compound1#compound2-series-000.py* and so on), and -hours is the time for one such job.
+
+Running the same command again continues where it stopped: calculations that have finished are skipped, and a job that is
+still in the queue is not submitted again. A larger -select adds structures and keeps those that are there, so you can start
+with few structures and extend the set later. Another -sobol, -mindist or -maxdist would give other structures for the same
+directories; the script then leaves the dimer alone and tells you so. Do not change -chunk while jobs of a dimer are in the queue.
+
+The flag cannot be combined with -norient, -ndist, -absdist, -user, -opt, -esp or -conf. It needs the Python modules numpy
+and scipy (*conda install -c conda-forge scipy*). The code that makes and selects the structures is in *dimer_sampling.py*; the
+method and the code it is derived from are by Julian Köngeter.
+
 For monomers the script computes the structure in *COMPOUNDS* of ACT-utilities (or the directory given
 with -compounds), or, with -conf, all conformations
 in *conf/monomer/compound.sdf* written by *generate_conformations.py* (see above):
@@ -211,7 +247,7 @@ To see what is in a database:
 ./results_db.py info mydata.db
 ./results_db.py list mydata.db -system 'water#*' -count
 ```
-Calculations can be selected with the flags -method, -basis, -type (for instance dimer-scans), -system, -index
+Calculations can be selected with the flags -method, -basis, -type (for instance dimer-scans or dimer-sobol), -system, -index
 and with a selection file (-sel) like the one for *run_calcs.py*.
 
 The energies are available without unpacking any file, as a table on the screen or in a csv file, with

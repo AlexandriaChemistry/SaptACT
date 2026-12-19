@@ -1946,3 +1946,56 @@ def test_output_to_a_closed_pipe(db, tmp_path):
     proc.stderr.close()
     assert proc.wait() == 141
     assert stderr == b""
+
+# ----------------------------------------------------------------------
+# Dimer structures from a Sobol sequence (run_calcs.py -sobol)
+# ----------------------------------------------------------------------
+
+def sobol_tree(tree:str, tmp_path)->str:
+    '''A copy of the calculations in tree with the scan of
+    methanol#water in dimer-sobol, with the files run_calcs.py -sobol
+    puts next to the calculations.'''
+    dst = str(tmp_path / "sobol")
+    shutil.copytree(tree, dst)
+    typedir = os.path.join(dst, "sapt2+-aug-cc-pvdz", "dimer-sobol")
+    os.makedirs(typedir)
+    sysdir  = os.path.join(typedir, "methanol#water")
+    os.rename(os.path.join(dst, sapt), sysdir)
+    for name in [ "sobol.json", "sobol.csv", "methanol#water-series.py" ]:
+        with open(os.path.join(sysdir, name), "w") as outf:
+            outf.write("{}\n")
+    return dst
+
+def test_add_sobol(tree, db, tmp_path):
+    summary = add_all(db, sobol_tree(tree, tmp_path))
+    assert summary["added"] == ncalc and summary["skipped"] == [] and summary["notes"] == []
+    con  = rdb.open_db(db)
+    rows = rdb.select_calcs(con, { "type": [ "dimer-sobol" ] })
+    assert [ row[1:6] for row in rows ] == [ ( "sapt2+", "aug-cc-pvdz", "dimer-sobol", "methanol#water", index )
+                                             for index in sorted(os.listdir(os.path.join(data, sapt))) ]
+    # The same results as for the scan
+    terms, rows = rdb.energy_table(con, { "type": [ "dimer-sobol" ] })
+    for method, basis, calctype, system, index, values in rows:
+        assert dict(zip(terms, values)) == reference(os.path.join(sapt, index))["energies"]
+    assert rdb.select_calcs(con, { "method": [ "sapt2+" ], "type": [ "dimer-scans" ] }) == []
+    assert rdb.verify_db(con) == []
+    con.close()
+
+def test_molprop_sobol(tree, db, tmp_path, monkeypatch):
+    need_molprop_modules()
+    work = str(tmp_path / "work")
+    os.makedirs(work)
+    monkeypatch.chdir(work)
+    # The molprop file of the dimers does not depend on the directory
+    # the calculations are in
+    files = {}
+    for name, src in [ ( "scans", tree ), ( "sobol", sobol_tree(tree, tmp_path) ) ]:
+        path = rdb.create_db(str(tmp_path / name))
+        add_all(path, src)
+        files[name] = os.path.join(work, name + ".xml")
+        run = run_script([ "molprop", path, "-method", "sapt2+", "-basis", "aug-cc-pvdz", "-compounds", compounds,
+                           "-o", files[name], "-g", os.path.join(work, name + ".log") ], work)
+        assert run.returncode == 0, run.stderr
+    content = read_bytes(files["sobol"])
+    assert b"methanol#water" in content and b"InteractionEnergy" in content
+    assert content == read_bytes(files["scans"])
