@@ -194,7 +194,7 @@ class Psi4Reader:
 
     def read(self, calc:str, compounds:list, monoq:dict)->bool:
         '''Interpret the log file for a calculation of type calc, which
-        is one of opt, sp, scans or esp, for a system consisting of
+        is one of opt, sp, scans, sobol or esp, for a system consisting of
         compounds. Returns whether there are correct results.'''
         for comp in compounds:
             if not comp in monoq:
@@ -614,7 +614,7 @@ def read_psi4_log(logfile:str, method:str, calc:str, compounds:list,
 
     logfile   path of the log file, that may be gzipped
     method    method and basis set as in the directory name, e.g. MP2-aug-cc-pvtz
-    calc      type of calculation: opt, sp, scans or esp
+    calc      type of calculation: opt, sp, scans, sobol or esp
     compounds names of the compounds in the system
     monoq     charge, multiplicity and number of atoms of (at least)
               these compounds, see get_monoq

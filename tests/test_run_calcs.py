@@ -681,3 +681,282 @@ def test_default_compounds(root):
     assert elem == [ "O", "H", "H" ]
     com = [ sum([ { "O": 16.0, "H": 1.0 }[elem[i]]*coords[i][m] for i in range(3) ])/18.0 for m in range(3) ]
     assert max([ abs(c) for c in com ]) < 1e-9
+
+# ----------------------------------------------------------------------
+# Structures of dimers from a Sobol sequence
+# ----------------------------------------------------------------------
+
+sapt_lot  = "sapt2+-aug-cc-pvdz"
+pair      = "water#water"
+sobol_job = "%s-dimer-sobol-water_water" % sapt_lot
+# Van der Waals radii in data/vdwradii.dat, in Angstrom
+radius    = { "O": 1.52, "H": 1.2 }
+
+def run_sobol(root, flags:list, dryrun:bool=True, expect:int=0, dimer:str=pair):
+    '''Run run_calcs.py for a dimer, by default that of water, with the
+    structure of water in root/compounds and, without dryrun, the fake
+    queue.'''
+    pytest.importorskip("scipy")
+    compounds = root / "compounds"
+    if not os.path.isdir(compounds):
+        os.makedirs(compounds)
+        shutil.copy(os.path.join(here, "compounds", "water.sdf"), compounds)
+    with open(root / "dimers.dat", "w") as outf:
+        outf.write(dimer + "\n")
+    env = dict(os.environ)
+    env["PATH"] = str(root / "bin") + os.pathsep + env["PATH"]
+    env["USER"] = "someone"
+    cmd = [ sys.executable, script, "-dimers", "dimers.dat", "-submit", "sbatch",
+            "-method", "sapt2+", "-basis", "aug-cc-pvdz", "-compounds", "compounds" ]
+    if dryrun:
+        cmd.append("-dryrun")
+    run = subprocess.run(cmd + flags, cwd=root, capture_output=True, text=True, env=env)
+    assert run.returncode == expect, run.stderr
+    return run.stderr if expect else run.stdout
+
+sobol_flags = [ "-sobol", "64", "-mindist", "0.8", "-maxdist", "2" ]
+
+def dimer_structure(path)->list:
+    '''The two compounds in a job script, each as a list of
+    ( element, [ x, y, z ] ).'''
+    sys.path.insert(0, saptact)
+    import run_calcs as rc
+    lines = rc.script_geometry(str(path))
+    assert lines.count(" --") == 1 and lines[0] == " 0 1"
+    split = lines.index(" --")
+    assert lines[split+1] == " 0 1"
+    mols  = []
+    for part in [ lines[1:split], lines[split+2:] ]:
+        mols.append([ ( line.split()[0], [ float(x) for x in line.split()[1:] ] ) for line in part ])
+    return mols
+
+def relative_contact(mols:list)->float:
+    import math
+    return min([ math.dist(x1, x2)/(radius[e1] + radius[e2])
+                 for e1, x1 in mols[0] for e2, x2 in mols[1] ])
+
+def sobol_rows(mydir)->list:
+    import csv
+    with open(mydir / "sobol.csv", "r", newline="") as inf:
+        return list(csv.DictReader(inf))
+
+def snapshot(mydir)->dict:
+    files = {}
+    for dp, dn, fn in os.walk(mydir):
+        for f in fn:
+            with open(os.path.join(dp, f), "rb") as inf:
+                files[os.path.relpath(os.path.join(dp, f), mydir)] = inf.read()
+    return files
+
+def test_sobol_dimers(root):
+    import json
+    mydir  = root / sapt_lot / "dimer-sobol" / pair
+    series = mydir / (pair + "-series.py")
+    names  = [ "%04d" % i for i in range(8) ]
+    out = run_sobol(root, sobol_flags + [ "-select", "8" ])
+    assert "%s: 8 structures out of 64 Sobol points, 0 finished before, 8 to run" % pair in out
+    assert sorted(os.listdir(mydir)) == names + [ "sobol.csv", "sobol.json", pair + "-series.py" ]
+    assert series_names(series) == names
+    with open(series, "r") as inf:
+        assert ("#SBATCH -J %s\n" % sobol_job) in inf.read()
+    with open(mydir / "sobol.json", "r") as inf:
+        assert json.load(inf) == { "sobol": 64, "mindist": 0.8, "maxdist": 2.0,
+                                   "conformations": False, "chunk": 0 }
+    rows = sobol_rows(mydir)
+    assert [ row["directory"] for row in rows ] == names
+    # Different points of the sequence, not simply the first ones
+    points = [ int(row["sobol_index"]) for row in rows ]
+    assert len(set(points)) == 8 and max(points) < 64 and points != list(range(8))
+    first = None
+    for row in rows:
+        name = row["directory"]
+        mols = dimer_structure(mydir / name / (name + ".py"))
+        assert [ [ elem for elem, xyz in mol ] for mol in mols ] == [ [ "O", "H", "H" ] ]*2
+        # The first compound is the same in all, the second one is at
+        # the relative contact distance of the table
+        if first is None:
+            first = mols[0]
+        assert mols[0] == first
+        contact = relative_contact(mols)
+        assert 0.8 - 1e-5 <= contact <= 2 + 1e-5
+        assert abs(contact - float(row["contact"])) < 1e-5
+        # A rigid water molecule
+        for i, j in [ ( 0, 1 ), ( 0, 2 ), ( 1, 2 ) ]:
+            assert abs(math_dist(mols[1][i][1], mols[1][j][1]) - math_dist(first[i][1], first[j][1])) < 1e-5
+        with open(mydir / name / (name + ".py"), "r") as inf:
+            assert ("mydict[\"remark\"] = 'sobol-%s'\n" % row["sobol_index"]) in inf.read()
+    # The same again changes nothing
+    before = snapshot(mydir)
+    run_sobol(root, sobol_flags + [ "-select", "8" ])
+    assert snapshot(mydir) == before
+    # A finished calculation is skipped, a larger selection adds
+    # structures to those that are there
+    with open(mydir / "0002" / "0002.out", "w") as outf:
+        outf.write("    3\nEnergy -0.001 sobol-%d\n" % points[2])
+    out = run_sobol(root, sobol_flags + [ "-select", "12" ])
+    assert "12 structures out of 64 Sobol points, 1 finished before, 11 to run" in out
+    more = [ "%04d" % i for i in range(12) ]
+    assert series_names(series) == [ name for name in more if name != "0002" ]
+    after = snapshot(mydir)
+    for name in names:
+        script_name = os.path.join(name, name + ".py")
+        assert after[script_name] == before[script_name]
+    assert [ int(row["sobol_index"]) for row in sobol_rows(mydir) ][:8] == points
+    # A smaller selection keeps the table of all structures
+    out = run_sobol(root, sobol_flags + [ "-select", "4" ])
+    assert "4 structures out of 64 Sobol points, 1 finished before, 3 to run" in out
+    assert len(sobol_rows(mydir)) == 12
+    assert series_names(series) == [ "0000", "0001", "0003" ]
+    # A directory with another structure is left alone
+    other = mydir / "0001" / "0001.py"
+    with open(other, "r") as inf:
+        content = inf.read().replace("\n O ", "\n O 9.0 9.0 9.0 #", 1)
+    with open(other, "w") as outf:
+        outf.write(content)
+    out = run_sobol(root, sobol_flags + [ "-select", "4" ])
+    assert "Directory %s/0001 holds another structure than Sobol point %d, it is left alone" % ( pair, points[1] ) in out
+    assert "1 finished before, 2 to run, 1 directories with another structure" in out
+    assert series_names(series) == [ "0000", "0003" ]
+    with open(other, "r") as inf:
+        assert inf.read() == content
+
+def math_dist(x1:list, x2:list)->float:
+    import math
+    return math.dist(x1, x2)
+
+def test_sobol_all_structures(root):
+    # Without -select all points, in the order of the selection
+    mydir = root / sapt_lot / "dimer-sobol" / pair
+    out   = run_sobol(root, [ "-sobol", "16", "-mindist", "1", "-maxdist", "1" ])
+    assert "16 structures out of 16 Sobol points, 0 finished before, 16 to run" in out
+    rows  = sobol_rows(mydir)
+    assert sorted([ int(row["sobol_index"]) for row in rows ]) == list(range(16))
+    assert [ float(row["contact"]) for row in rows ] == [ 1.0 ]*16
+
+@pytest.mark.parametrize("flags, change", [
+    ( [ "-sobol", "64", "-mindist", "0.9", "-maxdist", "2" ], "mindist 0.8 instead of 0.9" ),
+    ( [ "-sobol", "64", "-mindist", "0.8", "-maxdist", "3" ], "maxdist 2.0 instead of 3.0" ),
+    ( [ "-sobol", "128", "-mindist", "0.8", "-maxdist", "2" ], "sobol 64 instead of 128" ) ])
+def test_sobol_other_flags(root, flags, change):
+    mydir = root / sapt_lot / "dimer-sobol" / pair
+    run_sobol(root, sobol_flags + [ "-select", "4" ])
+    before = snapshot(mydir)
+    out = run_sobol(root, flags + [ "-select", "6" ])
+    assert "were made with other flags (%s)" % change in out
+    assert snapshot(mydir) == before
+
+def test_sobol_chunks(root):
+    mydir = root / sapt_lot / "dimer-sobol" / pair
+    fake_queue(root)
+    run_sobol(root, sobol_flags + [ "-select", "8" ], dryrun=False)
+    assert submitted(root) == [ os.path.join(sapt_lot, "dimer-sobol", pair, pair + "-series.py") ]
+    # In the queue: not submitted again
+    fake_queue(root, queued=[ sobol_job ])
+    out = run_sobol(root, sobol_flags + [ "-select", "8" ], dryrun=False)
+    assert "Job %s is in the queue already" % sobol_job in out
+    assert len(submitted(root)) == 1
+    # and not divided in another way
+    before = snapshot(mydir)
+    out = run_sobol(root, sobol_flags + [ "-select", "8", "-chunk", "3" ], dryrun=False)
+    assert "there are jobs in the queue that were made with -chunk 0" in out
+    assert snapshot(mydir) == before and len(submitted(root)) == 1
+    # The job is gone: one job for every three directories, and the
+    # script for all of them is removed
+    fake_queue(root)
+    os.remove(root / "submitted")
+    with open(mydir / "0004" / "0004.out", "w") as outf:
+        outf.write("    3\nEnergy -0.001\n")
+    run_sobol(root, sobol_flags + [ "-select", "8", "-chunk", "3" ], dryrun=False)
+    scripts = [ "%s-series-%03d.py" % ( pair, i ) for i in range(3) ]
+    assert sorted([ f for f in os.listdir(mydir) if f.endswith(".py") ]) == scripts
+    assert [ series_names(mydir / name) for name in scripts ] == [
+        [ "0000", "0001", "0002" ], [ "0003", "0005" ], [ "0006", "0007" ] ]
+    for i in range(3):
+        with open(mydir / scripts[i], "r") as inf:
+            assert ("#SBATCH -J %s-%03d\n" % ( sobol_job, i )) in inf.read()
+    assert submitted(root) == [ os.path.join(sapt_lot, "dimer-sobol", pair, name) for name in scripts ]
+    # A part that is in the queue is not submitted again, a part that
+    # has finished has no script, more structures give more parts
+    fake_queue(root, queued=[ sobol_job + "-001" ])
+    os.remove(root / "submitted")
+    for name in [ "0000", "0001", "0002" ]:
+        with open(mydir / name / (name + ".out"), "w") as outf:
+            outf.write("    3\nEnergy -0.001\n")
+    out = run_sobol(root, sobol_flags + [ "-select", "11", "-chunk", "3" ], dryrun=False)
+    assert "Job %s-001 is in the queue already" % sobol_job in out
+    assert sorted([ f for f in os.listdir(mydir) if f.endswith(".py") ]) == [
+        "%s-series-%03d.py" % ( pair, i ) for i in [ 1, 2, 3 ] ]
+    assert series_names(mydir / ("%s-series-003.py" % pair)) == [ "0009", "0010" ]
+    assert submitted(root) == [ os.path.join(sapt_lot, "dimer-sobol", pair, "%s-series-%03d.py" % ( pair, i ))
+                                for i in [ 2, 3 ] ]
+    # Another division while a part is in the queue is refused
+    out = run_sobol(root, sobol_flags + [ "-select", "11", "-chunk", "4" ], dryrun=False)
+    assert "there are jobs in the queue that were made with -chunk 3" in out
+
+@pytest.mark.parametrize("flags, message", [
+    ( [ "-sobol", "64", "-mindist", "0.8" ], "-sobol needs -mindist and -maxdist" ),
+    ( [ "-sobol", "64", "-maxdist", "2" ], "-sobol needs -mindist and -maxdist" ),
+    ( sobol_flags + [ "-norient", "4" ], "-sobol cannot be combined with -norient" ),
+    ( sobol_flags + [ "-ndist", "4", "-absdist" ], "-sobol cannot be combined with -ndist and -absdist" ),
+    ( sobol_flags + [ "-opt" ], "-sobol cannot be combined with -opt" ),
+    ( sobol_flags + [ "-esp" ], "-sobol cannot be combined with -esp" ),
+    ( sobol_flags + [ "-user" ], "-sobol cannot be combined with -user" ),
+    ( sobol_flags + [ "-conf" ], "-sobol does not work with the conformations of -conf yet" ),
+    ( sobol_flags + [ "-select", "65" ], "-select should be at least 1 and at most the number of -sobol" ),
+    ( sobol_flags + [ "-select", "0" ], "-select should be at least 1" ),
+    ( sobol_flags + [ "-chunk", "-1" ], "-chunk cannot be negative" ),
+    ( [ "-sobol", "64", "-mindist", "2", "-maxdist", "0.8" ], "-mindist should be larger than 0 and at most -maxdist" ),
+    ( [ "-sobol", "64", "-mindist", "0", "-maxdist", "0.8" ], "-mindist should be larger than 0" ),
+    ( [ "-sobol", "16384", "-mindist", "0.8", "-maxdist", "2" ], "At most 10000 structures for each dimer" ),
+    ( [ "-sobol", "-4", "-mindist", "0.8", "-maxdist", "2" ], "-sobol cannot be negative" ),
+    ( [ "-select", "4" ], "-select works with -sobol only" ),
+    ( [ "-chunk", "4" ], "-chunk works with -sobol only" ) ])
+def test_sobol_flag_errors(root, flags, message):
+    assert message in run_sobol(root, flags, expect=2)
+    assert not os.path.exists(root / sapt_lot)
+
+def test_sobol_needs_dimers(root):
+    run = subprocess.run([ sys.executable, script, "-dryrun", "-monomers", "sel.dat", "-method", "MP2",
+                           "-basis", "aug-cc-pvtz" ] + sobol_flags,
+                         cwd=root, capture_output=True, text=True)
+    assert run.returncode == 2 and "-sobol works with -dimers only" in run.stderr
+
+def test_dimer_scan_unchanged(root):
+    '''The orientation scan writes the same geometry as before the
+    geometry lines were moved to a function, and has its defaults.'''
+    run_sobol(root, [ "-ndist", "2" ])
+    mydir = root / sapt_lot / "dimer-scans" / pair
+    names = sorted([ name for name in os.listdir(mydir) if os.path.isdir(mydir / name) ])
+    assert len(names) == 2
+    sys.path.insert(0, saptact)
+    import run_calcs as rc
+    lines = rc.script_geometry(str(mydir / names[0] / (names[0] + ".py")))
+    assert lines[0] == " 0 1" and lines[4:6] == [ " --", " 0 1" ] and len(lines) == 9
+    assert all([ len(line.split()) == 4 for line in lines[1:4] + lines[6:] ])
+
+def test_sobol_few_structures(root):
+    # Two atoms at one distance: all points give the same structure
+    compounds = root / "compounds"
+    os.makedirs(compounds)
+    for name, elem in [ ( "helium", "He" ), ( "neon", "Ne" ) ]:
+        with open(compounds / (name + ".sdf"), "w") as outf:
+            outf.write("%s\n     RDKit          3D\n\n  1  0  0  0  0  0  0  0  0  0999 V2000\n" % name)
+            outf.write("%10.4f%10.4f%10.4f %-3s 0  0  0  0  0  0  0  0  0  0  0  0\n" % ( 0, 0, 0, elem ))
+            outf.write("M  END\n$$$$\n")
+    dimer = "helium#neon"
+    mydir = root / sapt_lot / "dimer-sobol" / dimer
+    flags = [ "-sobol", "16", "-mindist", "1", "-maxdist", "1", "-select", "4" ]
+    out   = run_sobol(root, flags, dimer=dimer)
+    assert "%s: There are 1 different structures, cannot select 4, all of them are used" % dimer in out
+    assert "%s: 1 structures out of 16 Sobol points, 0 finished before, 1 to run" % dimer in out
+    assert sorted(os.listdir(mydir)) == [ "0000", dimer + "-series.py", "sobol.csv", "sobol.json" ]
+    sys.path.insert(0, saptact)
+    import run_calcs as rc
+    lines = rc.script_geometry(str(mydir / "0000" / "0000.py"))
+    assert [ line.split()[0] for line in lines ] == [ "0", "He", "--", "0", "Ne" ]
+    # The sum of the radii in data/vdwradii.dat, 1.4 and 1.54 Angstrom
+    assert abs(math_dist([ float(x) for x in lines[1].split()[1:] ],
+                         [ float(x) for x in lines[4].split()[1:] ]) - 2.94) < 1e-5
+    # At a range of distances the points differ
+    out = run_sobol(root, [ "-sobol", "16", "-mindist", "1", "-maxdist", "2", "-select", "4" ], dimer=dimer)
+    assert "were made with other flags (maxdist 1.0 instead of 2.0)" in out

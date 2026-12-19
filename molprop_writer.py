@@ -86,7 +86,7 @@ def add_dimers(mm:molprops.Molprop, act_mols:Molecules, args:list, logf, ahof, s
         dimerlist = get_dimer_selection(args.selection, act_mols)
     elif None != args.dimerselection:
         dimerlist = get_dimerselection(args.dimerselection, act_mols)
-    for calc in [ "opt", "scans" ]:
+    for calc in [ "opt", "scans", "sobol" ]:
         dimers = "dimer-" + calc
         if not source.has_type(dimers):
             continue

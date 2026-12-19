@@ -1,8 +1,8 @@
 # Plan: Sobol sampling of dimer structures in run_calcs.py
 
-Status: stage 1 is implemented on the branch `dimer-sampling` (2026-12-19),
-the other stages are not. Written 2026-12-19, after the decisions in
-section 3.
+Status: stage 1 is implemented on the branch `dimer-sampling` and stage 2
+on the branch `dimer-sobol-run-calcs` (2026-12-19), the other stages are
+not. Written 2026-12-19, after the decisions in section 3.
 
 ## 1. Goal
 
@@ -58,7 +58,7 @@ Taken by David van der Spoel on 2026-12-19:
   not taken over.
 - D4. Julian is part of the team and agrees to his code going into SaptACT.
 
-Choices made in this plan that have not been confirmed:
+Choices made in this plan, confirmed by David van der Spoel on 2026-12-19:
 
 - C1. The Sobol structures go into their own directory `dimer-sobol`, next
   to `dimer-scans` (section 5.4).
@@ -139,28 +139,41 @@ adds structures.
 | `-sobol N` | Make N Sobol candidates for each dimer. Powers of two cover best. |
 | `-select M` | Keep the M candidates that differ most. Without it all are kept. |
 | `-mindist`, `-maxdist` | Range of the relative contact distance. Must be given with `-sobol`: the defaults (2.5 and 5.0) are not meant as relative values. |
+| `-chunk K` | Divide the calculations of a dimer over jobs of K directories each. Without it one job runs them all. |
 | `-conf` | Take the structures of the compounds from the conformations in `conf/monomer` (stage 3). |
 
 `-sobol` cannot be combined with `-norient`, `-ndist`, `-absdist`, `-user`,
-`-opt` or `-esp`.
+`-opt`, `-esp` or `-freq`.
 
 The structures go into `method-basis/dimer-sobol/mon1#mon2/0000`, `0001` and
 so on, numbered by their rank in the selection. A directory of their own
 keeps them apart from the scans in `dimer-scans`, which are numbered from
 0200, and lets `results_db.py` select them with `-type dimer-sobol`. For
-that, `sobol` has to be added to the list `calcs` in `results_db.py`. Four
-digits allow 10,000 structures per dimer.
+that, `sobol` is in the list `calcs` in `results_db.py` and in the types of
+dimers that `molprop_writer.py` reads. Four digits allow 10,000 structures
+per dimer.
 
 Each dimer directory gets a file `sobol.json` with the flags used (N,
-mindist, maxdist, whether `-conf`), and a file `sobol.csv` with one line per
-selected structure: rank, Sobol index, the angles, s, r and the names of the
-conformations. The job script carries the Sobol index as its remark.
+mindist, maxdist, whether `-conf`, and the chunk size), and a file
+`sobol.csv` with one line per selected structure: directory, Sobol index,
+the angles, s, r and the distance to the structures selected before it;
+with stage 3 the names of the conformations as well. The job script carries
+the Sobol index as its remark (`sobol-<index>`), which ends up in the
+results. The coordinates are rounded to 1e-6 Angstrom before they are
+written, so that a second run compares equal numbers.
 
 ### 5.5 Jobs and repeated runs
 
 - One series job per dimer runs its calculations one after the other, with
   `write_series_script` as for the conformations of a monomer. With
-  `-chunk K` the series is split into jobs of K calculations (C3).
+  `-chunk K` the series is split into jobs of K directories (C3): directory
+  i is always in part i // K, with the script `mon1#mon2-series-000.py` and
+  so on and the part number at the end of the job name. A part is submitted
+  if it has calculations left and is not in the queue. Since a directory
+  does not change part, a part that is in the queue is never run by a second
+  job. Another K while jobs of the dimer are in the queue is refused for
+  that reason. Series scripts that the run did not write are removed: they
+  divide the directories in another way or have nothing left to do.
 - A second run with the same flags skips what has finished, does not submit
   a series that is in the queue, and leaves a directory with another
   structure alone, as the monomer series does. `write_dimer_input` gets a
@@ -168,7 +181,11 @@ conformations. The job script carries the Sobol index as its remark.
   the comparison uses what is written.
 - A second run with another N, mindist or maxdist would select other
   structures for the same ranks. `run_calcs.py` compares the flags with
-  `sobol.json` and stops with a message if they differ.
+  `sobol.json` and, if they differ, leaves that dimer alone with a message
+  and goes on with the other dimers. A smaller `-select` than before works
+  on the first structures only and keeps the longer `sobol.csv`.
+- If there are fewer different structures than `-select` asks for, all of
+  them are used, with a message.
 
 ## 6. Stages
 
@@ -176,7 +193,8 @@ Each stage is a branch and a pull request of its own.
 
 1. `dimer_sampling.py` with placement and selection, and its tests.
 2. `-sobol` and `-select` in `run_calcs.py`: directories, `sobol.json`,
-   `sobol.csv`, series job, `sobol` in `results_db.py`, README.
+   `sobol.csv`, series job, `-chunk`, `sobol` in `results_db.py` and
+   `molprop_writer.py`, README.
 3. `-conf` with `-sobol`: flexible monomers.
 4. Symmetry: the descriptor is made the same for structures that differ by
    an exchange of equivalent atoms, or of the two compounds of a homodimer
@@ -200,7 +218,11 @@ Each stage is a branch and a pull request of its own.
   a larger selection are the selection of M; duplicates are removed.
 - `run_calcs.py -dryrun -sobol 64 -select 8` writes eight directories, the
   series script and the two files. A second run adds nothing, `-select 12`
-  adds four, another `-mindist` stops with a message.
+  adds four, another `-mindist` is refused with a message.
+- `-chunk`: the parts, their job names, a part in the queue, another chunk
+  size while a job is in the queue.
+- `results_db.py` and the molprop writer read `dimer-sobol` as they read
+  `dimer-scans`.
 - The combinations of flags that are not allowed give a message.
 - Stage 3: the conformations in the scripts are those in `sobol.csv`.
 - Stage 4: the descriptor of water#water does not change when the hydrogens

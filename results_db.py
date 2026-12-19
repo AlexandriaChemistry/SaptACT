@@ -28,7 +28,7 @@ default_level    = 10
 default_ncore    = 4
 # The directories of run_calcs.py are named complex-calc
 complexes        = [ "monomer", "dimer" ]
-calcs            = [ "opt", "sp", "scans", "esp" ]
+calcs            = [ "opt", "sp", "scans", "sobol", "esp" ]
 # Kinds of files of a calculation and the kinds extracted by default
 all_kinds        = [ "input", "log", "results", "out", "xyz", "grid", "esp" ]
 esp_files        = { "grid": "grid.dat", "esp": "grid_esp.dat" }
@@ -2005,7 +2005,7 @@ def cmd_withdraw(args):
 def add_selection_args(parser):
     parser.add_argument("-method", "--method", nargs="+", help="Select these QM method(s)", type=str, default=None)
     parser.add_argument("-basis", "--basis", nargs="+", help="Select these basis set(s)", type=str, default=None)
-    parser.add_argument("-type", "--type", nargs="+", help="Select these type(s) of calculation, e.g. dimer-scans or monomer-esp", type=str, default=None)
+    parser.add_argument("-type", "--type", nargs="+", help="Select these type(s) of calculation, e.g. dimer-scans, dimer-sobol or monomer-esp", type=str, default=None)
     parser.add_argument("-system", "--system", nargs="+", help="Select these system(s), e.g. water#ammonia. Wildcards are allowed if you quote them, e.g. 'water#*'", type=str, default=None)
     parser.add_argument("-index", "--index", nargs="+", help="Select these index(es) of calculations, e.g. 0261", type=str, default=None)
     parser.add_argument("-sel", "--sel", help="Select the systems in this selection file, in the format used by run_calcs.py", type=str, default=None)
