@@ -7,7 +7,7 @@ jobs:
   # The reader of Psi4 log files and the results database with zstd from
   # the standard library of Python. Without ACT-utilities and RDKit, hence
   # the test that takes the compounds from alexandria.json and the tests of
-  # generate_conformations.py are skipped here.
+  # generate_conformations.py and dimer_sampling.py are skipped here.
   python:
     runs-on: ubuntu-latest
     env:
@@ -41,7 +41,7 @@ jobs:
       - name: Install ACT-utilities and the dependencies
         shell: bash -el {0}
         run: |
-          conda install -c alexandriachemistry -c conda-forge act-utilities zstandard pytest
+          conda install -c alexandriachemistry -c conda-forge act-utilities scipy zstandard pytest
           conda list
       - name: Run the tests
         shell: bash -el {0}

@@ -1,7 +1,8 @@
 # Plan: Sobol sampling of dimer structures in run_calcs.py
 
-Status: plan only, nothing is implemented. Written 2026-12-19, after the
-decisions in section 3.
+Status: stage 1 is implemented on the branch `dimer-sampling` (2026-12-19),
+the other stages are not. Written 2026-12-19, after the decisions in
+section 3.
 
 ## 1. Goal
 
@@ -206,10 +207,9 @@ Each stage is a branch and a pull request of its own.
   of one water or the two waters are exchanged.
 
 The conda job of the CI fails on a skipped test, so scipy has to be in its
-environment. Whether the act-utilities package brings it in has not been
-checked; if not, it is added to the install line of
-`.github/workflows/tests.yml`. The job without conda skips these tests when
-numpy or scipy is missing.
+environment. The act-utilities package depends on numpy but not on scipy,
+which is therefore on the install line of `.github/workflows/tests.yml`.
+The job without conda has neither and skips these tests.
 
 ## 8. Not in this plan
 
