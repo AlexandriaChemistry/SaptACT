@@ -132,8 +132,8 @@ Use -chunk to divide the calculations of a dimer over more jobs: with -chunk 50 
 
 Running the same command again continues where it stopped: calculations that have finished are skipped, and a job that is
 still in the queue is not submitted again. A larger -select adds structures and keeps those that are there, so you can start
-with few structures and extend the set later. Another -sobol, -mindist or -maxdist, or other structures of the compounds,
-would give other structures for the same directories; the script then leaves the dimer alone and tells you so. Move the
+with few structures and extend the set later. Another -sobol, -mindist or -maxdist, -conf or -nosym where there was none,
+or other structures of the compounds, would give other structures for the same directories; the script then leaves the dimer alone and tells you so. Move the
 directory of the dimer away if you want to start anew. Do not change -chunk while jobs of a dimer are in the queue.
 
 With -conf the dimers are made of the conformations of the two compounds in *conf/monomer/compound.sdf*, written by
@@ -147,6 +147,15 @@ the second compound for a point are the same with and without -conf. The table *
 conformations of each structure. Both compounds need a file with conformations, also if there is just one, as for an atom;
 a dimer for which one is missing is skipped with a message. The selection with -select compares the distances between the
 atoms of the two compounds only, not those within a compound.
+
+Many structures are the same but for the numbering of the atoms: a water molecule with its two hydrogens exchanged, or
+the two molecules of a water dimer taking each other's place. The selection treats such structures as the same one, so that
+-select covers more structures that really differ. The symmetry operations are taken from the structure of each compound, or
+with -conf of each conformation: atoms of the same element may change places if no distance within the compound changes by
+more than 0.1 Angstrom, which holds for the rotations and reflections of a symmetric molecule, also if it is slightly
+distorted. For a dimer of one compound the two molecules may change places as well. The script prints the number of
+equivalent numberings it found, for instance 8 for the water dimer. With -nosym the atoms are taken as numbered, which you
+need to continue a set of structures that was made that way.
 
 The flag cannot be combined with -norient, -ndist, -absdist, -user, -opt or -esp. It needs the Python modules numpy
 and scipy (*conda install -c conda-forge scipy*). The code that makes and selects the structures is in *dimer_sampling.py*; the

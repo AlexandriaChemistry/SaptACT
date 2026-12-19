@@ -482,7 +482,7 @@ max_sobol   = 10000
 sobol_decimals = 6
 # What determines the structures made with -sobol, as stored in
 # sobol.json: the flags and a checksum of the structures of the compounds
-sobol_flags = [ "sobol", "mindist", "maxdist", "conformations", "structures" ]
+sobol_flags = [ "sobol", "mindist", "maxdist", "conformations", "structures", "symmetry" ]
 
 def sobol_module():
     '''The module that makes and selects the structures for -sobol.'''
@@ -577,6 +577,7 @@ class Psi4jobs:
         self.sobol       = args.sobol
         self.select      = args.select
         self.chunk       = args.chunk
+        self.symmetry    = not args.nosym
         self.mindist     = args.mindist
         self.maxdist     = args.maxdist
         self.databases   = [ open_results_db(path) for path in (args.db or []) ]
@@ -1687,13 +1688,20 @@ while (table[ib][0]-table[ia][0]) > toler:
             radii.append([ 10*vdwdict[ll] for ll in label ])
         flags = { "sobol": self.sobol, "mindist": self.mindist,
                   "maxdist": self.maxdist, "conformations": self.confdir is not None,
-                  "structures": structures_checksum(labels, coords) }
+                  "structures": structures_checksum(labels, coords),
+                  "symmetry": self.symmetry }
         # The directory may have been made in another way
         jsonfile = os.path.join(pair, "sobol.json")
         oldflags = read_sobol_flags(jsonfile)
         if oldflags is not None:
             changed = []
             for ff in sobol_flags:
+                if ff == "symmetry":
+                    # Without it in a file written before there was symmetry
+                    if oldflags.get(ff, False) != flags[ff]:
+                        changed.append("%s the symmetry of the compounds, see -nosym" %
+                                       ( "with" if oldflags.get(ff, False) else "without" ))
+                    continue
                 if oldflags.get(ff) == flags[ff]:
                     continue
                 if ff == "structures" and not ff in oldflags:
@@ -1717,11 +1725,26 @@ while (table[ib][0]-table[ia][0]) > toler:
         except ValueError as err:
             print("%s: %s" % ( pair, str(err) ))
             return
+        # Structures that differ in the numbering of equivalent atoms
+        # only are the same for the selection: the symmetry operations
+        # of each conformation, and the exchange of two molecules of
+        # one compound
+        symmetry = None
+        norders  = 1
+        if self.symmetry:
+            perms    = [ [ ds.symmetries(labels[m], conf) for conf in coords[m] ] for m in [ 0, 1 ] ]
+            exchange = dimer["mon1"] == dimer["mon2"]
+            symmetry = ( cand["conf1"], cand["conf2"], perms[0], perms[1], exchange )
+            norders  = ( max([ len(pp) for pp in perms[0] ])*max([ len(pp) for pp in perms[1] ])*
+                         ( 2 if exchange else 1 ) )
+            if norders > ds.MAX_IMAGES:
+                print("%s: %d ways to number the atoms, more than the %d that are compared. The symmetry operations of the compounds are not used for those structures." %
+                      ( pair, norders, ds.MAX_IMAGES ))
         try:
-            order, insert = ds.select(cand["xyz1"], cand["xyz2"], self.select)
+            order, insert = ds.select(cand["xyz1"], cand["xyz2"], self.select, symmetry)
         except ValueError as err:
             # Fewer different structures than asked for: take them all
-            order, insert = ds.select(cand["xyz1"], cand["xyz2"])
+            order, insert = ds.select(cand["xyz1"], cand["xyz2"], None, symmetry)
             print("%s: %s, all of them are used" % ( pair, str(err) ))
         if len(order) == 0:
             print("%s: no structures, the compounds do not come as close as asked for" % pair)
@@ -1796,6 +1819,9 @@ while (table[ib][0]-table[ia][0]) > toler:
                 len(coords[0]), dimer["mon1"], len(coords[1]), dimer["mon2"] )
         if nother > 0:
             msg += ", %d directories with another structure" % nother
+        if norders > 1:
+            msg += ". Symmetry: %s%d equivalent ways to number the atoms" % (
+                "up to " if self.confdir is not None else "", norders )
         print(msg)
         # One job for all, or one for each part of the directories. A
         # directory is always in the same part, so that a part that is
@@ -2262,7 +2288,8 @@ def check_sobol_args(parser, args):
     if args.sobol < 0:
         parser.error("-sobol cannot be negative")
     if args.sobol == 0:
-        for flag, value in [ ( "-select", args.select is not None ), ( "-chunk", args.chunk != 0 ) ]:
+        for flag, value in [ ( "-select", args.select is not None ), ( "-chunk", args.chunk != 0 ),
+                             ( "-nosym", args.nosym ) ]:
             if value:
                 parser.error("%s works with -sobol only" % flag)
         return
@@ -2337,6 +2364,7 @@ orientations and distances evenly, see that flag.
     parser.add_argument("-norient", "--norient", help="Number of dimer orientation to compute, see help text. Default "+str(norient), type=int, default=None)
     parser.add_argument("-sobol", "--sobol", help="With -dimers: make structures of each dimer from this many points of a Sobol sequence, which covers the directions, the orientations and the distances evenly and is the same every time; powers of two cover best. The structures of the compounds are those in the directory of -compounds, or with -conf their conformations: the Sobol point then also tells which conformation of each compound a structure is made of, such that the conformations are spread evenly over the structures. The first compound is not moved, the second one is turned and put in the direction the point gives, at a relative contact distance between -mindist and -maxdist, which have to be given: the smallest distance between an atom of the one and an atom of the other compound, divided by the sum of their Van der Waals radii. The structures go into the directories 0000, 0001 and so on in method-basis/dimer-sobol/compound1#compound2, with the file sobol.csv that tells what each one is. One job per dimer, the script compound1#compound2-series.py, runs the calculations one after the other, see -chunk. Calling this script again with the same flags continues a series that was stopped: finished calculations are skipped, a series is not submitted again while its job is in the queue. Instead of -norient and -ndist. Default 0, not used", type=int, default=0)
     parser.add_argument("-select", "--select", help="With -sobol: compute only this many of the structures, those that differ most from each other in the distances between the atoms of the two compounds (farthest-point sampling). The directories are numbered in the order in which the structures are selected, hence a larger number later on adds structures to those that are there. By default all structures are computed", type=int, default=None)
+    parser.add_argument("-nosym", "--nosym", help="With -sobol: do not use the symmetry of the compounds in the selection. By default structures that differ in the numbering of equivalent atoms only, like the two hydrogens of water or the two molecules in a dimer of one compound, are the same structure for the selection, which then covers more really different ones. The symmetry operations are taken from the structure of each compound: atoms of the same element can change places if that changes no distance within the compound by more than 0.1 Angstrom. Use this flag to continue a set of structures that was made without symmetry", action="store_true")
     parser.add_argument("-chunk", "--chunk", help="With -sobol: divide the calculations of a dimer over jobs of this many directories each, the scripts compound1#compound2-series-000.py and so on, instead of one job for all. -hours is for one such job. Do not change this number while jobs of the dimer are in the queue. Default 0, one job", type=int, default=0)
     ncores = 4
     parser.add_argument("-ncores", "--ncores", help="Number of cores to use for each calculation, default "+str(ncores), type=int, default=ncores)

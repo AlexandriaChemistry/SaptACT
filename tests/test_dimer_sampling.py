@@ -302,3 +302,184 @@ def test_select_conformations():
     assert np.array_equal(order, ds.select(result["xyz1"], result["xyz2"], 16)[0][:8])
     with pytest.raises(ValueError):
         ds.descriptors(result["xyz1"][:5], result["xyz2"])
+
+# ----------------------------------------------------------------------
+# Symmetry
+# ----------------------------------------------------------------------
+
+water_elem   = [ "O", "H", "H" ]
+ammonia_elem = [ "N", "H", "H", "H" ]
+
+def is_group(perms)->bool:
+    # The first leaves the atoms in place, all differ, and one after
+    # the other is one of them again
+    have = set([ tuple(p) for p in perms.tolist() ])
+    if perms[0].tolist() != list(range(perms.shape[1])) or len(have) != len(perms):
+        return False
+    return all([ tuple(p[q].tolist()) in have for p in perms for q in perms ])
+
+def test_symmetries():
+    perms = ds.symmetries(water_elem, water)
+    assert perms.tolist() == [ [ 0, 1, 2 ], [ 0, 2, 1 ] ]
+    assert len(ds.symmetries(ammonia_elem, ammonia)) == 6
+    t = 0.6291
+    methane = np.array([ [ 0, 0, 0 ], [ t, t, t ], [ t, -t, -t ], [ -t, t, -t ], [ -t, -t, t ] ])
+    perms   = ds.symmetries([ "C" ] + [ "H" ]*4, methane)
+    assert len(perms) == 24 and is_group(perms)
+    # The reflection in the plane of benzene leaves the atoms in place
+    angle   = np.arange(6)*math.pi/3
+    benzene = np.concatenate([ np.c_[radius*np.cos(angle), radius*np.sin(angle), 0*angle]
+                               for radius in [ 1.39, 2.48 ] ])
+    perms   = ds.symmetries([ "C" ]*6 + [ "H" ]*6, benzene)
+    assert len(perms) == 12 and is_group(perms)
+    # Each operation keeps the distances
+    dist = np.linalg.norm(benzene[:, None] - benzene[None, :], axis=2)
+    for p in perms:
+        assert np.allclose(dist[p][:, p], dist)
+    # One atom, two atoms of one and of two elements
+    assert ds.symmetries([ "He" ], [ [ 0, 0, 0 ] ]).tolist() == [ [ 0 ] ]
+    pair = [ [ 0, 0, 0.55 ], [ 0, 0, -0.55 ] ]
+    assert ds.symmetries([ "N", "N" ], pair).tolist() == [ [ 0, 1 ], [ 1, 0 ] ]
+    assert ds.symmetries([ "C", "O" ], pair).tolist() == [ [ 0, 1 ] ]
+    # Atoms of another element do not change places
+    assert len(ds.symmetries([ "O", "H", "F" ], water)) == 1
+    # A structure that is a little off is symmetric still, one that is
+    # further off is not; the tolerance decides
+    longer = water + [ [ 0, 0, 0 ], [ 0.04, 0, -0.03 ], [ 0, 0, 0 ] ]
+    assert len(ds.symmetries(water_elem, longer)) == 2
+    assert len(ds.symmetries(water_elem, longer, tolerance=0.01)) == 1
+    assert len(ds.symmetries(water_elem, water + [ [ 0, 0, 0 ], [ 0.2, 0, 0 ], [ 0, 0, 0 ] ])) == 1
+    # Too many operations: none
+    assert ds.symmetries([ "C" ] + [ "H" ]*4, methane, most=23).tolist() == [ [ 0, 1, 2, 3, 4 ] ]
+    assert len(ds.symmetries([ "C" ] + [ "H" ]*4, methane, most=24)) == 24
+    with pytest.raises(ValueError):
+        ds.symmetries(water_elem, ammonia)
+
+def test_symmetries_group_with_tolerance():
+    # Three atoms of which the distances differ by a little less than
+    # the tolerance: the operations found are completed to a group
+    xyz   = np.array([ [ 0, 0, 0 ], [ 1.0, 0, 0 ], [ 0.5, 0.92, 0 ] ])
+    perms = ds.symmetries([ "H" ]*3, xyz)
+    assert is_group(perms) and len(perms) in [ 1, 2, 3, 6 ]
+
+def renumbered(xyz, perm):
+    # The structures with atom perm[i] in the place of atom i
+    return np.asarray(xyz)[..., perm, :]
+
+def test_canonical():
+    result = water_ammonia(64)
+    perms1 = ds.symmetries(water_elem, water)
+    perms2 = ds.symmetries(ammonia_elem, ammonia)
+    plain  = ds.descriptors(water, result["xyz2"])
+    mine   = ds.canonical(plain, 3, 4, perms1, perms2)
+    assert mine.shape == plain.shape
+    # Each is one of the orders of the distances, the first when
+    # compared number by number
+    for k in range(64):
+        orders = [ plain[k].reshape(3, 4)[p1][:, p2].ravel() for p1 in perms1 for p2 in perms2 ]
+        assert len(orders) == 12
+        assert min([ tuple(np.round(o, ds.DECIMALS)) for o in orders ]) == tuple(np.round(mine[k], ds.DECIMALS))
+        assert any([ np.array_equal(o, mine[k]) for o in orders ])
+    # Some structures were given in another order than that
+    assert 0 < np.sum(np.any(mine != plain, axis=1)) < 64
+    # The same again, and the same with the atoms renumbered (but for
+    # rounding, where two orders have the same distances)
+    assert np.array_equal(ds.canonical(mine, 3, 4, perms1, perms2), mine)
+    for p1 in perms1:
+        for p2 in perms2:
+            other = ds.descriptors(renumbered(water, p1), renumbered(result["xyz2"], p2))
+            assert np.allclose(ds.canonical(other, 3, 4, perms1, perms2), mine, rtol=0, atol=1e-12)
+    # Without operations nothing changes
+    same = ds.canonical(plain, 3, 4, perms1[:1], perms2[:1])
+    assert np.array_equal(same, plain) and same is not plain
+    assert ds.canonical(plain[:0], 3, 4, perms1, perms2).shape == ( 0, 12 )
+    for bad in [ ( plain, 3, 3, perms1, perms1 ), ( plain, 3, 4, [ [ 0, 1, 1 ] ], perms2 ),
+                 ( plain, 3, 4, perms1, [ [ 0, 1, 2 ] ] ), ( plain, 3, 4, perms1, perms2, True ) ]:
+        with pytest.raises(ValueError):
+            ds.canonical(*bad)
+
+def test_canonical_exchange():
+    # Two water molecules: the one can be taken for the other
+    result = ds.candidates(water, water_radii, water, water_radii, 64, 0.8, 2.0)
+    perms  = ds.symmetries(water_elem, water)
+    plain  = ds.descriptors(water, result["xyz2"])
+    mine   = ds.canonical(plain, 3, 3, perms, perms, True)
+    turned = ds.descriptors(result["xyz2"], np.array([ water ]*64))
+    assert not np.allclose(turned, plain)
+    assert np.allclose(ds.canonical(turned, 3, 3, perms, perms, True), mine, rtol=0, atol=1e-12)
+    # Not the same without the exchange, for most structures
+    assert np.sum(np.any(ds.canonical(turned, 3, 3, perms, perms) != ds.canonical(plain, 3, 3, perms, perms), axis=1)) > 32
+
+def test_canonical_mirror_image():
+    # The reflection that exchanges the hydrogens of this water (x to
+    # -x) gives another position of the ammonia with the same energy
+    result = water_ammonia(32)
+    mirror = result["xyz2"]*[ -1, 1, 1 ]
+    perms1 = ds.symmetries(water_elem, water)
+    perms2 = ds.symmetries(ammonia_elem, ammonia)
+    plain  = ds.descriptors(water, result["xyz2"])
+    other  = ds.descriptors(water, mirror)
+    assert not np.allclose(plain, other)
+    assert np.allclose(ds.canonical(plain, 3, 4, perms1, perms2), ds.canonical(other, 3, 4, perms1, perms2), atol=1e-9)
+    # The selection takes just one of each pair
+    both   = np.concatenate([ result["xyz2"], mirror ])
+    zero   = np.zeros(64, dtype=int)
+    order, insert = ds.select(water, both, None, ( zero, zero, [ perms1 ], [ perms2 ], False ))
+    assert sorted(order.tolist()) == list(range(32))
+    assert len(ds.select(water, both)[0]) == 64
+
+def test_canonical_too_many(monkeypatch):
+    result = ds.candidates(water, water_radii, water, water_radii, 16, 0.8, 2.0)
+    perms  = ds.symmetries(water_elem, water)
+    plain  = ds.descriptors(water, result["xyz2"])
+    whole  = ds.canonical(plain, 3, 3, perms, perms, True)
+    # Eight orders. With fewer allowed the operations of the compounds
+    # are left out, the exchange of the two is not
+    monkeypatch.setattr(ds, "MAX_IMAGES", 7)
+    fewer  = ds.canonical(plain, 3, 3, perms, perms, True)
+    assert np.array_equal(fewer, ds.canonical(plain, 3, 3, perms[:1], perms[:1], True))
+    assert not np.array_equal(fewer, whole)
+    monkeypatch.setattr(ds, "MAX_IMAGES", 3)
+    assert np.array_equal(ds.canonical(plain, 3, 3, perms, perms), plain)
+
+def test_symmetric_descriptors():
+    # Conformations with their own operations: the second water is
+    # not symmetric
+    conf1  = np.array([ water, water + [ [ 0, 0, 0 ], [ 0.3, 0, 0 ], [ 0, 0, 0 ] ] ])
+    perms1 = [ ds.symmetries(water_elem, conf) for conf in conf1 ]
+    perms2 = [ ds.symmetries(ammonia_elem, ammonia) ]
+    assert [ len(p) for p in perms1 ] == [ 2, 1 ]
+    result = ds.candidates(conf1, water_radii, ammonia, ammonia_radii, 64, 0.8, 2.0)
+    mine   = ds.symmetric_descriptors(result["xyz1"], result["xyz2"], result["conf1"], result["conf2"],
+                                      perms1, perms2)
+    plain  = ds.descriptors(result["xyz1"], result["xyz2"])
+    for which in [ 0, 1 ]:
+        rows = np.flatnonzero(result["conf1"] == which)
+        assert len(rows) == 32
+        assert np.array_equal(mine[rows], ds.canonical(plain[rows], 3, 4, perms1[which], perms2[0]))
+    # The selection with symmetry is incremental as well
+    symmetry = ( result["conf1"], result["conf2"], perms1, perms2, False )
+    order, insert = ds.select(result["xyz1"], result["xyz2"], 8, symmetry)
+    assert np.array_equal(order, ds.select(result["xyz1"], result["xyz2"], 16, symmetry)[0][:8])
+    with pytest.raises(ValueError):
+        ds.symmetric_descriptors(result["xyz1"], result["xyz2"], result["conf1"][:5], result["conf2"], perms1, perms2)
+
+def test_select_symmetry_spread():
+    # With symmetry the structures selected differ more from each
+    # other, also when their atoms are renumbered
+    result = ds.candidates(water, water_radii, water, water_radii, 1024, 0.8, 2.0)
+    perms  = ds.symmetries(water_elem, water)
+    plain  = ds.descriptors(water, result["xyz2"])
+    zero   = np.zeros(len(plain), dtype=int)
+    def nearest(order)->float:
+        # Mean distance to the nearest other structure, in any numbering
+        total = 0
+        for i in order:
+            orders = []
+            for source in [ plain[i].reshape(3, 3), plain[i].reshape(3, 3).T ]:
+                orders += [ source[p1][:, p2].ravel() for p1 in perms for p2 in perms ]
+            total += min([ np.min(np.linalg.norm(np.array(orders) - plain[j], axis=1)) for j in order if j != i ])
+        return total/len(order)
+    without = nearest(ds.select(water, result["xyz2"], 40)[0])
+    with_it = nearest(ds.select(water, result["xyz2"], 40, ( zero, zero, [ perms ], [ perms ], True ))[0])
+    assert with_it > 1.2*without
