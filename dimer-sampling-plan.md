@@ -1,8 +1,7 @@
 # Plan: Sobol sampling of dimer structures in run_calcs.py
 
-Status: stages 1 and 2 are in main (pull request 55, 2026-12-19), stage 3
-is implemented on the branch `dimer-sobol-conformations`, stages 4 and 5
-are not. Written 2026-12-19, after the decisions in section 3.
+Status: stages 1 to 3 are in main (pull requests 55 and 57, 2026-12-19),
+stage 4 is implemented on the branch `dimer-sobol-symmetry`, stage 5 is not. Written 2026-12-19, after the decisions in section 3.
 
 ## 1. Goal
 
@@ -72,7 +71,7 @@ Choices made in this plan, confirmed by David van der Spoel on 2026-12-19:
 | `sobol_points`, `rotation`, the placement loop of `generate` | Taken over | Reproducible, even coverage |
 | `descriptor`, `scale`, `farthest_points`, removal of duplicates | Taken over, without the energy | Works on the geometry alone |
 | `minimum_distance`, `geometry_allowed` | Replaced | The contact distance is set exactly (section 5.2), so nothing needs to be rejected for it |
-| `symmetry_permutations` | Replaced by the function of that name in `generate_conformations.py` | Already in the repository |
+| `symmetry_permutations` | Replaced by `symmetries` in `dimer_sampling.py`, which takes the operations from the structure | See section 5.6 |
 | OpenMM energies, energy window, energy regions | Left out | D2 |
 | Normal-mode and bond/angle perturbation, Hessian readers | Left out | D3 |
 | Multimers, shells, PDB and CSV files of the candidates | Left out | `run_calcs.py` and SAPT handle two compounds, and write job directories directly |
@@ -140,6 +139,7 @@ adds structures.
 | `-select M` | Keep the M candidates that differ most. Without it all are kept. |
 | `-mindist`, `-maxdist` | Range of the relative contact distance. Must be given with `-sobol`: the defaults (2.5 and 5.0) are not meant as relative values. |
 | `-chunk K` | Divide the calculations of a dimer over jobs of K directories each. Without it one job runs them all. |
+| `-nosym` | Do not use the symmetry of the compounds in the selection (section 5.6). |
 | `-conf` | Take the structures of the compounds from the conformations in `conf/monomer`. |
 
 `-sobol` cannot be combined with `-norient`, `-ndist`, `-absdist`, `-user`,
@@ -190,6 +190,52 @@ written, so that a second run compares equal numbers.
 - If there are fewer different structures than `-select` asks for, all of
   them are used, with a message.
 
+### 5.6 Symmetry
+
+As in the Sobol script, the descriptor of a structure is put in the order,
+out of all orders that the symmetry allows, that comes first when the lists
+of distances are compared number by number (rounded to 1e-5 Angstrom).
+Equivalent structures then have the same descriptor: exact duplicates are
+removed and near-equivalent ones are close to each other in the
+farthest-point sampling. The distance between two such descriptors is never
+smaller than the smallest distance over all numberings, so no difference is
+hidden. Where two orders of one structure start with nearly the same
+distances the choice between them is arbitrary, and two near-equivalent
+structures can still end up far apart; that leaves some redundancy in.
+
+The symmetry operations are not taken from the bond graph
+(`symmetry_permutations` of `generate_conformations.py`), as first planned
+and as the Sobol script does, but from the structure: the ways to renumber
+atoms of the same element that change no distance within the compound by
+more than 0.1 Angstrom (`symmetries` in `dimer_sampling.py`). Reasons:
+
+- For a rigid compound only these give equivalent dimers. Exchanging two
+  hydrogens of a methyl group of ethanol, which the bond graph allows, gives
+  a structure with other distances to the rest of the molecule, never one of
+  the candidates.
+- The bond graph gives very many operations for ordinary compounds: 6 for
+  each methyl and 2 for each methylene group, 48 for 1-butanol and 4608 for
+  its dimer, above any practical limit, upon which nothing would be used,
+  not even the exchange of the two molecules. The structure gives the point
+  group: 2 for water, 12 for benzene, 24 for methane, 48 for SF6.
+- No RDKit and no bonds are needed.
+
+With `-conf` each conformation has its own operations. The tolerance lets a
+slightly distorted conformation of a symmetric molecule keep its symmetry.
+Because of the tolerance the operations found are completed to a group.
+Two molecules of one compound can also take each other's place (the
+transposed distances). If a structure has more than 4096 orders, only that
+exchange is used, with a message.
+
+`sobol.json` stores whether symmetry was used. `-nosym` turns it off, and is
+needed to continue a set of structures made before this stage, for which
+the file has no such entry.
+
+Measured for water#water, 200 structures out of 4096 points: the mean
+distance of a selected structure to the nearest other one, in the best of
+the 8 numberings, is 0.81 Angstrom with and 0.58 without symmetry; the
+smallest 0.34 and 0.17.
+
 ## 6. Stages
 
 Each stage is a branch and a pull request of its own.
@@ -209,11 +255,9 @@ Each stage is a branch and a pull request of its own.
    would prefer the most distorted conformations.
 4. Symmetry: the descriptor is made the same for structures that differ by
    an exchange of equivalent atoms, or of the two compounds of a homodimer
-   such as water#water. Uses `symmetry_permutations` of
-   `generate_conformations.py`, with its limit on the number of
-   permutations; above the limit the atom order is used as it is, with a
-   message. Without this stage equivalent structures count as different,
-   which costs some redundancy but is not wrong.
+   such as water#water. Without this stage equivalent structures count as
+   different, which costs some redundancy but is not wrong. See section 5.6
+   for how it is done, which is not as first planned.
 5. `orient()` draws uniform orientations (C2). Independent of the other
    stages.
 
@@ -239,8 +283,11 @@ Each stage is a branch and a pull request of its own.
   and their combinations are used equally often; one conformation gives the
   structures made without `-conf`; other conformations than before are
   refused.
-- Stage 4: the descriptor of water#water does not change when the hydrogens
-  of one water or the two waters are exchanged.
+- Stage 4: the operations of water, ammonia, methane and benzene; the
+  descriptor of water#water does not change when the hydrogens of one water
+  or the two waters are exchanged; a structure and its mirror image in a
+  symmetry plane of the first compound are one structure for the selection;
+  the selected structures are further apart with symmetry than without.
 
 The conda job of the CI fails on a skipped test, so scipy has to be in its
 environment. The act-utilities package depends on numpy but not on scipy,

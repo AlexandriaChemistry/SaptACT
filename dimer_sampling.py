@@ -25,6 +25,15 @@ farthest-point sampling on the distances between the atoms of the two
 compounds. The selection is incremental: the first M structures are the
 same whatever the number asked for.
 
+Structures can be the same but for the numbering of the atoms: with the
+hydrogens of a water molecule exchanged, or the two molecules of a
+dimer of one compound. To let the selection see these as the same, the
+distances of a structure are put in the order, out of those that the
+symmetry of its compounds allows, that comes first when the lists are
+compared number by number. The symmetry of a compound is taken from its
+structure: the ways to renumber atoms of the same element that leave
+all distances within the compound as they are, within a tolerance.
+
 All coordinates, radii and distances are in Angstrom. The functions
 work on arrays only; they read and write no files.
 
@@ -44,6 +53,14 @@ DIMENSION_CONF = 8
 # Structures of which all distances between the compounds agree to this
 # many decimals (Angstrom) are the same
 DECIMALS = 5
+# A renumbering of the atoms of a compound is a symmetry operation if no
+# distance within the compound changes by more than this (Angstrom).
+# Wide enough for the conformations of generate_conformations.py of a
+# symmetric compound, in which bond lengths differ by a few percent.
+SYMMETRY_TOLERANCE = 0.1
+# Most symmetry operations of a compound, and most ways to renumber the
+# atoms of a dimer, that are used
+MAX_IMAGES = 4096
 
 def sobol_points(count:int, dimension:int=DIMENSION):
     '''The first count points of the Sobol sequence (count x dimension),
@@ -213,6 +230,138 @@ def descriptors(xyz1, xyz2):
     dist = np.linalg.norm(xyz1[:, :, None, :] - xyz2[:, None, :, :], axis=3)
     return dist.reshape(len(xyz2), xyz1.shape[1]*xyz2.shape[1])
 
+def symmetries(elements:list, xyz, tolerance:float=SYMMETRY_TOLERANCE,
+               most:int=MAX_IMAGES):
+    '''The symmetry operations of a structure (n x 3) as ways to
+    renumber its atoms (m x n), the first one leaving all atoms in
+    place: operation p puts atom p[i] in the place of atom i. Atoms
+    change places with atoms of the same element only, and no distance
+    between two atoms changes by more than tolerance. Rotations and
+    reflections both give such a renumbering; one that leaves all
+    atoms in place, like the reflection in the plane of a flat
+    molecule, is not listed again. If there are more than most
+    operations just the first one is returned.'''
+    xyz = np.asarray(xyz, dtype=float)
+    if xyz.ndim != 2 or xyz.shape[1] != 3 or len(elements) != len(xyz):
+        raise ValueError("One element and three coordinates for each atom are needed")
+    natom    = len(xyz)
+    identity = np.arange(natom).reshape(1, natom)
+    dist     = np.linalg.norm(xyz[:, None, :] - xyz[None, :, :], axis=2)
+    # An atom can take the place of one with the same element and the
+    # same distances to the other atoms, in whatever order
+    profile  = np.sort(dist, axis=1)
+    allowed  = [ [ j for j in range(natom) if elements[j] == elements[i] and
+                   np.max(np.abs(profile[i] - profile[j])) <= tolerance ]
+                 for i in range(natom) ]
+    found    = []
+    perm     = []
+    used     = [ False ]*natom
+    def place(i:int)->bool:
+        # Whether the search can go on
+        if i == natom:
+            found.append(list(perm))
+            return len(found) <= most
+        for j in allowed[i]:
+            if used[j] or ( i > 0 and np.max(np.abs(dist[j, perm] - dist[i, :i])) > tolerance ):
+                continue
+            used[j] = True
+            perm.append(j)
+            more = place(i + 1)
+            perm.pop()
+            used[j] = False
+            if not more:
+                return False
+        return True
+    if not place(0):
+        return identity
+    # With a tolerance two operations one after the other need not have
+    # been found: add those, to make it a group
+    group = { tuple(p): None for p in [ list(range(natom)) ] + found }
+    todo  = list(group.keys())
+    while len(todo) > 0:
+        p = todo.pop()
+        for q in list(group.keys()):
+            for new in [ tuple(p[k] for k in q), tuple(q[k] for k in p) ]:
+                if not new in group:
+                    group[new] = None
+                    todo.append(new)
+        if len(group) > most:
+            return identity
+    return np.array(list(group.keys()), dtype=int)
+
+def canonical(desc, n1:int, n2:int, perms1, perms2, exchange:bool=False):
+    '''The descriptors desc (k x (n1 n2)) of structures of two compounds
+    with n1 and n2 atoms, each in the order that comes first out of
+    those that the symmetry operations perms1 (m1 x n1) and perms2
+    (m2 x n2) of the two compounds give, and with exchange (two
+    molecules of one compound) also the two molecules taking each
+    other's place. Lists are compared number by number, rounded to
+    DECIMALS; the first number that differs decides. Structures that
+    differ in the numbering of equivalent atoms only get the same
+    descriptor in this way. With more than MAX_IMAGES orders the
+    symmetry operations are left out.'''
+    desc   = np.asarray(desc, dtype=float)
+    perms1 = np.asarray(perms1, dtype=int).reshape(-1, n1)
+    perms2 = np.asarray(perms2, dtype=int).reshape(-1, n2)
+    if desc.ndim != 2 or desc.shape[1] != n1*n2:
+        raise ValueError("The descriptors should have %d numbers for each structure" % ( n1*n2 ))
+    for perms, natom in [ ( perms1, n1 ), ( perms2, n2 ) ]:
+        if len(perms) == 0 or not np.array_equal(np.sort(perms, axis=1), np.tile(np.arange(natom), ( len(perms), 1 ))):
+            raise ValueError("A symmetry operation should have each atom once")
+    if exchange and n1 != n2:
+        raise ValueError("Two compounds with different numbers of atoms cannot be exchanged")
+    if len(perms1)*len(perms2)*( 2 if exchange else 1 ) > MAX_IMAGES:
+        perms1 = perms1[:1]
+        perms2 = perms2[:1]
+    # Where in the descriptor each number of an order comes from. With
+    # the compounds exchanged it is taken from the transposed distances.
+    orders = [ ( False, ( p1[:, None]*n2 + p2[None, :] ).ravel() ) for p1 in perms1 for p2 in perms2 ]
+    if exchange:
+        orders += [ ( True, ( p2[:, None]*n1 + p1[None, :] ).ravel() ) for p2 in perms2 for p1 in perms1 ]
+    given  = np.arange(n1*n2)
+    orders = [ order for order in orders if order[0] or not np.array_equal(order[1], given) ]
+    if len(orders) == 0 or len(desc) == 0:
+        return desc.copy()
+    source  = { False: desc }
+    if exchange:
+        source[True] = desc.reshape(-1, n1, n2).transpose(0, 2, 1).reshape(-1, n1*n2)
+    rounded = { key: np.round(value, DECIMALS) for key, value in source.items() }
+    best    = rounded[False].copy()
+    choice  = np.full(len(desc), -1, dtype=int)
+    for number, ( swap, index ) in enumerate(orders):
+        mine    = rounded[swap][:, index]
+        differ  = mine != best
+        rows    = np.flatnonzero(differ.any(axis=1))
+        first   = differ[rows].argmax(axis=1)
+        rows    = rows[mine[rows, first] < best[rows, first]]
+        best[rows]   = mine[rows]
+        choice[rows] = number
+    result = desc.copy()
+    for number in np.unique(choice[choice >= 0]):
+        rows = np.flatnonzero(choice == number)
+        swap, index  = orders[number]
+        result[rows] = source[swap][rows][:, index]
+    return result
+
+def symmetric_descriptors(xyz1, xyz2, conf1, conf2, perms1:list, perms2:list,
+                          exchange:bool=False):
+    '''The descriptors of structures, see descriptors(), in the order
+    that canonical() gives. conf1 and conf2 are the numbers of the
+    conformations of the two compounds in each structure, perms1 and
+    perms2 the symmetry operations of each conformation, see
+    symmetries().'''
+    desc  = descriptors(xyz1, xyz2)
+    conf1 = np.asarray(conf1, dtype=int)
+    conf2 = np.asarray(conf2, dtype=int)
+    if len(conf1) != len(desc) or len(conf2) != len(desc):
+        raise ValueError("There should be a conformation number for each structure")
+    n2    = np.asarray(xyz2).shape[1]
+    n1    = desc.shape[1]//n2 if n2 > 0 else 0
+    for which1, which2 in sorted(set(zip(conf1.tolist(), conf2.tolist()))):
+        rows = np.flatnonzero(( conf1 == which1 ) & ( conf2 == which2 ))
+        desc[rows] = canonical(desc[rows], n1, n2, perms1[which1], perms2[which2], exchange)
+    return desc
+
 def unique_rows(values, decimals:int=DECIMALS):
     '''The numbers of the rows that differ from all rows before them
     when rounded to decimals, in increasing order.'''
@@ -266,7 +415,7 @@ def farthest_points(features, count:int)->tuple:
         nearest[chosen] = -1
     return np.array(chosen, dtype=int), np.array(insert, dtype=float)
 
-def select(xyz1, xyz2, count:int=None)->tuple:
+def select(xyz1, xyz2, count:int=None, symmetry:tuple=None)->tuple:
     '''The count structures that differ most, out of those with the
     first compound at xyz1 (n1 x 3, or k x n1 x 3 if it is not the same
     in all structures) and the second one at xyz2 (k x n2 x 3).
@@ -274,8 +423,15 @@ def select(xyz1, xyz2, count:int=None)->tuple:
     left out first. Without count all remaining structures are
     returned. Returns the numbers of the structures in the order in
     which they were chosen, and for each the distance (in the scaled
-    descriptors) to those chosen before it.'''
-    desc = descriptors(xyz1, xyz2)
+    descriptors) to those chosen before it.
+
+    With symmetry, the arguments of symmetric_descriptors() after the
+    coordinates, structures that differ in the numbering of equivalent
+    atoms only are the same.'''
+    if symmetry is None:
+        desc = descriptors(xyz1, xyz2)
+    else:
+        desc = symmetric_descriptors(xyz1, xyz2, *symmetry)
     keep = unique_rows(desc)
     if count is None:
         count = len(keep)

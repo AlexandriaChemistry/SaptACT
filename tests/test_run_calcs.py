@@ -763,7 +763,7 @@ def test_sobol_dimers(root):
         flags = json.load(inf)
     assert len(flags.pop("structures")) == 16
     assert flags == { "sobol": 64, "mindist": 0.8, "maxdist": 2.0,
-                      "conformations": False, "chunk": 0 }
+                      "conformations": False, "symmetry": True, "chunk": 0 }
     rows = sobol_rows(mydir)
     assert [ row["directory"] for row in rows ] == names
     # Different points of the sequence, not simply the first ones
@@ -911,7 +911,8 @@ def test_sobol_chunks(root):
     ( [ "-sobol", "16384", "-mindist", "0.8", "-maxdist", "2" ], "At most 10000 structures for each dimer" ),
     ( [ "-sobol", "-4", "-mindist", "0.8", "-maxdist", "2" ], "-sobol cannot be negative" ),
     ( [ "-select", "4" ], "-select works with -sobol only" ),
-    ( [ "-chunk", "4" ], "-chunk works with -sobol only" ) ])
+    ( [ "-chunk", "4" ], "-chunk works with -sobol only" ),
+    ( [ "-nosym" ], "-nosym works with -sobol only" ) ])
 def test_sobol_flag_errors(root, flags, message):
     assert message in run_sobol(root, flags, expect=2)
     assert not os.path.exists(root / sapt_lot)
@@ -1066,3 +1067,56 @@ def test_sobol_conformations_missing(root):
     out = run_sobol(root, sobol_flags + [ "-conf" ])
     assert "%s: the conformations of water do not all have the same atoms in the same order, see water_0001" % pair in out
     assert not os.path.exists(root / sapt_lot / "dimer-sobol" / pair)
+
+def test_sobol_symmetry(root):
+    import json
+    mydir = root / sapt_lot / "dimer-sobol" / pair
+    flags = sobol_flags + [ "-select", "8" ]
+    # Two hydrogens in each water and two waters
+    out = run_sobol(root, flags)
+    assert "8 to run. Symmetry: 8 equivalent ways to number the atoms" in out
+    with_it = [ int(row["sobol_index"]) for row in sobol_rows(mydir) ]
+    before  = snapshot(mydir)
+    # Without symmetry other structures are selected, which is refused
+    # in the same directory
+    out = run_sobol(root, flags + [ "-nosym" ])
+    assert "were made in another way (with the symmetry of the compounds, see -nosym)" in out
+    assert snapshot(mydir) == before
+    shutil.rmtree(mydir)
+    out = run_sobol(root, flags + [ "-nosym" ])
+    assert "8 to run" in out and not "Symmetry" in out
+    without = [ int(row["sobol_index"]) for row in sobol_rows(mydir) ]
+    assert without != with_it
+    with open(mydir / "sobol.json", "r") as inf:
+        stored = json.load(inf)
+    assert stored["symmetry"] is False
+    # A set of structures made before there was symmetry is continued
+    # with -nosym only
+    del stored["symmetry"]
+    with open(mydir / "sobol.json", "w") as outf:
+        json.dump(stored, outf)
+    before = snapshot(mydir)
+    out = run_sobol(root, flags)
+    assert "were made in another way (without the symmetry of the compounds, see -nosym)" in out
+    assert snapshot(mydir) == before
+    out = run_sobol(root, sobol_flags + [ "-select", "10", "-nosym" ])
+    assert "10 structures out of 64 Sobol points, 0 finished before, 10 to run" in out
+    assert [ int(row["sobol_index"]) for row in sobol_rows(mydir) ][:8] == without
+    after = snapshot(mydir)
+    for name in [ "%04d" % i for i in range(8) ]:
+        assert after[os.path.join(name, name + ".py")] == before[os.path.join(name, name + ".py")]
+
+def test_sobol_symmetry_conformations(root):
+    # Each conformation has its own symmetry: one of these waters is
+    # symmetric within the tolerance, the other one is not
+    write_water_conformations(root, 1)
+    path = root / "conf" / "monomer" / "water.sdf"
+    with open(path, "r") as inf:
+        first = inf.read()
+    lines = first.replace("water_0000", "water_0001").splitlines()
+    last  = max([ i for i in range(len(lines)) if " H  " in lines[i] ])
+    lines[last] = "%10.4f%10.4f%10.4f" % ( 0.0, -1.1, -0.468 ) + lines[last][30:]
+    with open(path, "w") as outf:
+        outf.write(first + "\n".join(lines) + "\n")
+    out = run_sobol(root, sobol_flags + [ "-conf", "-select", "8" ])
+    assert "from 2 conformations of water and 2 of water. Symmetry: up to 8 equivalent ways to number the atoms" in out
