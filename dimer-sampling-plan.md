@@ -1,0 +1,224 @@
+# Plan: Sobol sampling of dimer structures in run_calcs.py
+
+Status: plan only, nothing is implemented. Written 2026-12-19, after the
+decisions in section 3.
+
+## 1. Goal
+
+`run_calcs.py -dimers` should be able to make a set of dimer structures that
+covers the relative positions and orientations of the two compounds evenly,
+is the same every time it is made, and can be thinned to the structures that
+differ most from each other. The method comes from the script
+`sobol_fsp_sampling_multimers_nm.py` by Julian Köngeter (csb,
+`/home/julkon/sampling`), which is not in a repository. The parts of it that
+fit SaptACT are moved into this repository, with Julian as their author.
+
+## 2. What there is now
+
+### run_calcs.py
+
+With `-norient N -ndist M` the function `run_one_dimer` rotates both
+compounds randomly and puts the second one at M distances along z. The
+distance is the closest contact relative to the sum of the Van der Waals
+radii of the two closest atoms (`-mindist`, `-maxdist`). This has three
+weaknesses:
+
+- **The orientations are not uniform.** `orient()` draws all three angles
+  uniformly. In a check with 200,000 draws, 29% of the approach directions
+  fell within the cap |x| > 0.9 around the x axis of the compound, where a
+  uniform distribution gives 10%.
+- **A run cannot be repeated or continued.** There is no seed, and a second
+  run adds new directories instead of recognising the earlier ones.
+- **Each structure is a job of its own.** Hundreds of structures per dimer
+  mean hundreds of jobs.
+
+### The Sobol script
+
+- `generate` places the moving compound with a six-dimensional Sobol
+  sequence: direction of its centre of mass (2), orientation (3) and
+  distance (1). It rejects candidates with atoms too close or a centre of
+  mass distance out of range.
+- `subsample` computes an interaction energy for every candidate with
+  OpenMM, keeps those in an energy window, and selects the most different
+  ones by farthest-point sampling on all distances between atoms of
+  different compounds, plus the energy. Optionally it distorts the monomers
+  afterwards, by bond and angle changes or along normal modes.
+
+## 3. Decisions
+
+Taken by David van der Spoel on 2026-12-19:
+
+- D1. The distance coordinate is the closest contact relative to the sum of
+  the Van der Waals radii, the meaning `-mindist` and `-maxdist` already have.
+  There is no variant with the centre of mass distance.
+- D2. No energy screening in SaptACT. It will be done in ACT later.
+- D3. Flexible monomers come from the conformations that
+  `generate_conformations.py` writes (`-conf`). The normal-mode sampling is
+  not taken over.
+- D4. Julian is part of the team and agrees to his code going into SaptACT.
+
+Choices made in this plan that have not been confirmed:
+
+- C1. The Sobol structures go into their own directory `dimer-sobol`, next
+  to `dimer-scans` (section 5.4).
+- C2. `orient()` is corrected as well (stage 5).
+- C3. A series of a dimer can be split over several jobs (section 5.5).
+
+## 4. What is taken over
+
+| Part of the Sobol script | Here | Reason |
+|---|---|---|
+| `sobol_points`, `rotation`, the placement loop of `generate` | Taken over | Reproducible, even coverage |
+| `descriptor`, `scale`, `farthest_points`, removal of duplicates | Taken over, without the energy | Works on the geometry alone |
+| `minimum_distance`, `geometry_allowed` | Replaced | The contact distance is set exactly (section 5.2), so nothing needs to be rejected for it |
+| `symmetry_permutations` | Replaced by the function of that name in `generate_conformations.py` | Already in the repository |
+| OpenMM energies, energy window, energy regions | Left out | D2 |
+| Normal-mode and bond/angle perturbation, Hessian readers | Left out | D3 |
+| Multimers, shells, PDB and CSV files of the candidates | Left out | `run_calcs.py` and SAPT handle two compounds, and write job directories directly |
+
+## 5. Design
+
+### 5.1 Files
+
+- `dimer_sampling.py`, a new module that `run_calcs.py` imports when
+  `-sobol` is given. It holds functions on arrays of coordinates only: no
+  files, no Psi4, no ACT-utilities. It needs numpy and scipy
+  (`scipy.stats.qmc.Sobol`); RDKit only for the symmetry of stage 4.
+- `run_calcs.py`: new flags, a new branch for `-sobol` in `run_one_dimer`,
+  and the series job for dimers.
+- `tests/test_dimer_sampling.py` and additions to `tests/test_run_calcs.py`.
+
+### 5.2 Placement
+
+The first compound stays where it is, with its centre of mass at the origin.
+For candidate i the Sobol point q (unscrambled, so always the same) gives:
+
+| Coordinate | Meaning | Value |
+|---|---|---|
+| q0, q1 | direction d of the second compound | phi = 2 pi q0, cos(theta) = 2 q1 - 1 |
+| q2, q3, q4 | its orientation, Rz(alpha) Ry(beta) Rz(gamma) | alpha = 2 pi q2, gamma = 2 pi q3, cos(beta) = 2 q4 - 1 |
+| q5 | relative contact distance s | s = mindist + q5 (maxdist - mindist) |
+| q6, q7 | conformations of the two compounds, with `-conf` only | floor(q6 n1), floor(q7 n2) |
+
+The second compound is rotated and then moved along d to the distance r at
+which the smallest value of d_ij / (R_i + R_j) over all pairs of atoms i of
+the first and j of the second compound equals s, with R the Van der Waals
+radii of `data/vdwradii.dat`. This r has a closed form. For each pair, with
+c the vector from atom i to atom j before the move,
+
+    r_ij = -c.d + sqrt((c.d)^2 - c.c + (s (R_i + R_j))^2)
+
+and r is the largest r_ij. A candidate is dropped if no pair has a real
+root or r is not positive (a compound that would have to pass through the
+other one).
+
+This differs in one detail from the present code, which takes the pair of
+atoms with the shortest distance and divides by their radii. The smallest
+ratio is the better measure when hydrogens and heavy atoms are both close.
+
+### 5.3 Selection
+
+- The descriptor of a candidate is the list of all distances between an atom
+  of the first and an atom of the second compound.
+- Candidates with the same descriptor, rounded to 1e-5 Angstrom, are
+  duplicates; the one with the lowest index is kept.
+- Each column is scaled with its median and interquartile range.
+- Farthest-point sampling starts from the candidate closest to the origin of
+  the scaled descriptors and adds the one farthest from all chosen so far.
+  Ties go to the lowest index.
+
+The selection is incremental: the first M structures chosen are the same
+whatever the total number asked for. Raising `-select` later therefore only
+adds structures.
+
+### 5.4 Flags and directories
+
+| Flag | Meaning |
+|---|---|
+| `-sobol N` | Make N Sobol candidates for each dimer. Powers of two cover best. |
+| `-select M` | Keep the M candidates that differ most. Without it all are kept. |
+| `-mindist`, `-maxdist` | Range of the relative contact distance. Must be given with `-sobol`: the defaults (2.5 and 5.0) are not meant as relative values. |
+| `-conf` | Take the structures of the compounds from the conformations in `conf/monomer` (stage 3). |
+
+`-sobol` cannot be combined with `-norient`, `-ndist`, `-absdist`, `-user`,
+`-opt` or `-esp`.
+
+The structures go into `method-basis/dimer-sobol/mon1#mon2/0000`, `0001` and
+so on, numbered by their rank in the selection. A directory of their own
+keeps them apart from the scans in `dimer-scans`, which are numbered from
+0200, and lets `results_db.py` select them with `-type dimer-sobol`. For
+that, `sobol` has to be added to the list `calcs` in `results_db.py`. Four
+digits allow 10,000 structures per dimer.
+
+Each dimer directory gets a file `sobol.json` with the flags used (N,
+mindist, maxdist, whether `-conf`), and a file `sobol.csv` with one line per
+selected structure: rank, Sobol index, the angles, s, r and the names of the
+conformations. The job script carries the Sobol index as its remark.
+
+### 5.5 Jobs and repeated runs
+
+- One series job per dimer runs its calculations one after the other, with
+  `write_series_script` as for the conformations of a monomer. With
+  `-chunk K` the series is split into jobs of K calculations (C3).
+- A second run with the same flags skips what has finished, does not submit
+  a series that is in the queue, and leaves a directory with another
+  structure alone, as the monomer series does. `write_dimer_input` gets a
+  function for the geometry lines, as `geometry_lines` for monomers, so that
+  the comparison uses what is written.
+- A second run with another N, mindist or maxdist would select other
+  structures for the same ranks. `run_calcs.py` compares the flags with
+  `sobol.json` and stops with a message if they differ.
+
+## 6. Stages
+
+Each stage is a branch and a pull request of its own.
+
+1. `dimer_sampling.py` with placement and selection, and its tests.
+2. `-sobol` and `-select` in `run_calcs.py`: directories, `sobol.json`,
+   `sobol.csv`, series job, `sobol` in `results_db.py`, README.
+3. `-conf` with `-sobol`: flexible monomers.
+4. Symmetry: the descriptor is made the same for structures that differ by
+   an exchange of equivalent atoms, or of the two compounds of a homodimer
+   such as water#water. Uses `symmetry_permutations` of
+   `generate_conformations.py`, with its limit on the number of
+   permutations; above the limit the atom order is used as it is, with a
+   message. Without this stage equivalent structures count as different,
+   which costs some redundancy but is not wrong.
+5. `orient()` draws uniform orientations (C2). Independent of the other
+   stages.
+
+## 7. Tests
+
+- Rotation matrices are orthonormal with determinant 1; the directions of a
+  Sobol set are uniform.
+- After placement the smallest ratio equals s and no pair is below it; two
+  single atoms end at r = s (R1 + R2).
+- The same call gives the same structures; the first N candidates of 2N are
+  those of N.
+- Farthest-point sampling on a small set with a known answer; the first M of
+  a larger selection are the selection of M; duplicates are removed.
+- `run_calcs.py -dryrun -sobol 64 -select 8` writes eight directories, the
+  series script and the two files. A second run adds nothing, `-select 12`
+  adds four, another `-mindist` stops with a message.
+- The combinations of flags that are not allowed give a message.
+- Stage 3: the conformations in the scripts are those in `sobol.csv`.
+- Stage 4: the descriptor of water#water does not change when the hydrogens
+  of one water or the two waters are exchanged.
+
+The conda job of the CI fails on a skipped test, so scipy has to be in its
+environment. Whether the act-utilities package brings it in has not been
+checked; if not, it is added to the install line of
+`.github/workflows/tests.yml`. The job without conda skips these tests when
+numpy or scipy is missing.
+
+## 8. Not in this plan
+
+- Energy screening, an energy window and a balance between attractive and
+  repulsive structures: later, in ACT (D2). Until then the selection is by
+  geometry alone, and only `-mindist` keeps strongly repulsive structures
+  out.
+- Normal-mode (Wigner) distortions of the monomers (D3). If they are wanted
+  later, they fit best as a mode of `generate_conformations.py`.
+- Clusters of more than two compounds.
+- `-db` for dimers, so that a structure in a results database counts as
+  finished. It works for monomers only now.
