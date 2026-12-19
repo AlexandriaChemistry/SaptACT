@@ -959,8 +959,7 @@ def test_sobol_chunks(root):
     ( [ "-select", "4" ], "-select works with -sobol only" ),
     ( [ "-chunk", "4" ], "-chunk works with -sobol only" ),
     ( [ "-nosym" ], "-nosym works with -sobol only" ),
-    ( [ "-minimized", "-conf" ], "-minimized works with -sobol only" ),
-    ( sobol_flags + [ "-minimized" ], "-minimized works with -conf only" ) ])
+    ( [ "-minimized", "-conf" ], "-minimized works with -sobol only" ) ])
 def test_sobol_flag_errors(root, flags, message):
     assert message in run_sobol(root, flags, expect=2)
     assert not os.path.exists(root / sapt_lot)
@@ -1234,3 +1233,36 @@ def test_sobol_minimized_among_conformations(root):
         json.dump(stored, outf)
     out = run_sobol(root, sobol_flags + [ "-conf", "-select", "6" ])
     assert "6 structures out of 64 Sobol points, 0 finished before, 6 to run" in out
+
+def test_sobol_minimized_only(root):
+    '''Without -conf the dimers are made of the minimized structures
+    only, with -minimized and without it.'''
+    import json
+    mydir = root / sapt_lot / "dimer-sobol" / pair
+    # Conformations that are there are not used
+    write_water_conformations(root, 4)
+    out = run_sobol(root, sobol_flags + [ "-select", "6", "-minimized" ])
+    assert "6 structures out of 64 Sobol points, 0 finished before, 6 to run" in out
+    assert not "conformations" in out
+    explicit = snapshot(mydir)
+    assert not "conformation1" in explicit["sobol.csv"].decode()
+    with open(mydir / "sobol.json", "r") as inf:
+        stored = json.load(inf)
+    assert stored["conformations"] is False and stored["minimized"] is False
+    # Each compound is the structure in the directory of -compounds
+    sys.path.insert(0, saptact)
+    import run_calcs as rc
+    rc.elements.get_atomprops()
+    elem, xyz = rc.get_compound(str(root / "compounds"), "water", rc.elements.atomprops)
+    for name in [ "%04d" % i for i in range(6) ]:
+        mols = dimer_structure(mydir / name / (name + ".py"))
+        assert max([ abs(mols[0][i][1][m] - xyz[i][m]) for i in range(3) for m in range(3) ]) < 1e-6
+        mine = internal_distances(mols[1])
+        mini = internal_distances(list(zip(elem, xyz)))
+        assert max([ abs(a - b) for a, b in zip(mine, mini) ]) < 1e-5
+    # The same set of structures without the flag: it is continued
+    out = run_sobol(root, sobol_flags + [ "-select", "6" ])
+    assert not "another way" in out
+    assert snapshot(mydir) == explicit
+    out = run_sobol(root, sobol_flags + [ "-select", "8", "-minimized" ])
+    assert "8 structures out of 64 Sobol points, 0 finished before, 8 to run" in out
