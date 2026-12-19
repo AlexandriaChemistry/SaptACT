@@ -760,8 +760,10 @@ def test_sobol_dimers(root):
     with open(series, "r") as inf:
         assert ("#SBATCH -J %s\n" % sobol_job) in inf.read()
     with open(mydir / "sobol.json", "r") as inf:
-        assert json.load(inf) == { "sobol": 64, "mindist": 0.8, "maxdist": 2.0,
-                                   "conformations": False, "chunk": 0 }
+        flags = json.load(inf)
+    assert len(flags.pop("structures")) == 16
+    assert flags == { "sobol": 64, "mindist": 0.8, "maxdist": 2.0,
+                      "conformations": False, "chunk": 0 }
     rows = sobol_rows(mydir)
     assert [ row["directory"] for row in rows ] == names
     # Different points of the sequence, not simply the first ones
@@ -842,7 +844,7 @@ def test_sobol_other_flags(root, flags, change):
     run_sobol(root, sobol_flags + [ "-select", "4" ])
     before = snapshot(mydir)
     out = run_sobol(root, flags + [ "-select", "6" ])
-    assert "were made with other flags (%s)" % change in out
+    assert "were made in another way (%s)" % change in out
     assert snapshot(mydir) == before
 
 def test_sobol_chunks(root):
@@ -901,7 +903,6 @@ def test_sobol_chunks(root):
     ( sobol_flags + [ "-opt" ], "-sobol cannot be combined with -opt" ),
     ( sobol_flags + [ "-esp" ], "-sobol cannot be combined with -esp" ),
     ( sobol_flags + [ "-user" ], "-sobol cannot be combined with -user" ),
-    ( sobol_flags + [ "-conf" ], "-sobol does not work with the conformations of -conf yet" ),
     ( sobol_flags + [ "-select", "65" ], "-select should be at least 1 and at most the number of -sobol" ),
     ( sobol_flags + [ "-select", "0" ], "-select should be at least 1" ),
     ( sobol_flags + [ "-chunk", "-1" ], "-chunk cannot be negative" ),
@@ -959,4 +960,109 @@ def test_sobol_few_structures(root):
                          [ float(x) for x in lines[4].split()[1:] ]) - 2.94) < 1e-5
     # At a range of distances the points differ
     out = run_sobol(root, [ "-sobol", "16", "-mindist", "1", "-maxdist", "2", "-select", "4" ], dimer=dimer)
-    assert "were made with other flags (maxdist 1.0 instead of 2.0)" in out
+    assert "were made in another way (maxdist 1.0 instead of 2.0)" in out
+
+def write_water_conformations(root, nconf:int, stretch:float=0.02):
+    '''Conformations of water that differ in the bond length and the
+    angle, in root/conf/monomer.'''
+    confdir = root / "conf" / "monomer"
+    os.makedirs(confdir, exist_ok=True)
+    with open(confdir / "water.sdf", "w") as outf:
+        for i in range(nconf):
+            atoms = [ ( "O", 0.0, 0.117 + stretch*i ), ( "H", 0.763 - 0.015*i, -0.468 ),
+                      ( "H", -0.763 + 0.015*i, -0.468 ) ]
+            outf.write("water_%04d\n     RDKit          3D\n\n  3  2  0  0  0  0  0  0  0  0999 V2000\n" % i)
+            for elem, y, z in atoms:
+                outf.write("%10.4f%10.4f%10.4f %-3s 0  0  0  0  0  0  0  0  0  0  0  0\n" % ( 0.0, y, z, elem ))
+            outf.write("  1  2  1  0\n  1  3  1  0\nM  END\n$$$$\n")
+
+def internal_distances(mol:list)->list:
+    return [ math_dist(mol[i][1], mol[j][1]) for i in range(len(mol)) for j in range(i+1, len(mol)) ]
+
+def test_sobol_conformations(root):
+    import json
+    mydir = root / sapt_lot / "dimer-sobol" / pair
+    write_water_conformations(root, 4)
+    out = run_sobol(root, sobol_flags + [ "-conf" ])
+    assert "64 structures out of 64 Sobol points, 0 finished before, 64 to run, from 4 conformations of water and 4 of water" in out
+    with open(mydir / "sobol.json", "r") as inf:
+        flags = json.load(inf)
+    assert flags["conformations"] is True
+    # The conformations as run_calcs.py reads them
+    sys.path.insert(0, saptact)
+    import run_calcs as rc
+    confs = {}
+    rc.elements.get_atomprops()
+    for name, elem, xyz in rc.read_sdf_structures(str(root / "conf" / "monomer" / "water.sdf")):
+        rc.reset_com(elem, xyz, rc.elements.atomprops)
+        confs[name] = list(zip(elem, xyz))
+    rows = sobol_rows(mydir)
+    assert len(rows) == 64
+    used = []
+    for row in rows:
+        name = row["directory"]
+        mols = dimer_structure(mydir / name / (name + ".py"))
+        # The first compound is the conformation of the table, not moved
+        conf1 = confs[row["conformation1"]]
+        for i in range(3):
+            assert mols[0][i][0] == conf1[i][0]
+            assert max([ abs(mols[0][i][1][m] - conf1[i][1][m]) for m in range(3) ]) < 1e-6
+        # The second one is its conformation and no other, turned and moved
+        dist2 = internal_distances(mols[1])
+        for conf, atoms in confs.items():
+            same = max([ abs(a - b) for a, b in zip(dist2, internal_distances(atoms)) ]) < 1e-5
+            assert same == ( conf == row["conformation2"] )
+        assert abs(relative_contact(mols) - float(row["contact"])) < 1e-5
+        used.append(( row["conformation1"], row["conformation2"] ))
+    # The conformations are spread evenly, and so are their combinations
+    for which in [ 0, 1 ]:
+        assert sorted([ [ u[which] for u in used ].count(conf) for conf in confs ]) == [ 16 ]*4
+    assert len(set(used)) == 16
+    # A selection, and the same again
+    out = run_sobol(root, sobol_flags + [ "-conf", "-select", "8" ])
+    assert "8 structures out of 64 Sobol points, 0 finished before, 8 to run" in out
+    before = snapshot(mydir)
+    run_sobol(root, sobol_flags + [ "-conf", "conf/monomer", "-select", "8" ])
+    assert snapshot(mydir) == before
+    # Without the conformations, or with other ones, the structures
+    # would be other ones
+    out = run_sobol(root, sobol_flags + [ "-select", "8" ])
+    assert "were made in another way (conformations True instead of False, other structures of the compounds)" in out
+    write_water_conformations(root, 5)
+    out = run_sobol(root, sobol_flags + [ "-conf", "-select", "8" ])
+    assert "were made in another way (other structures of the compounds)" in out
+    assert snapshot(mydir) == before
+
+def test_sobol_one_conformation(root):
+    # One conformation of each compound gives the structures made
+    # without -conf of that structure
+    write_water_conformations(root, 1)
+    compounds = root / "compounds"
+    os.makedirs(compounds)
+    shutil.copy(root / "conf" / "monomer" / "water.sdf", compounds)
+    structures = []
+    for flags in [ [ "-conf" ], [] ]:
+        mydir = root / sapt_lot / "dimer-sobol" / pair
+        run_sobol(root, sobol_flags + [ "-select", "6" ] + flags)
+        files = snapshot(mydir)
+        structures.append([ files[os.path.join(name, name + ".py")] for name in [ "%04d" % i for i in range(6) ] ])
+        assert ( "conformation1" in files["sobol.csv"].decode() ) == ( flags == [ "-conf" ] )
+        shutil.rmtree(mydir)
+    assert structures[0] == structures[1]
+
+def test_sobol_conformations_missing(root):
+    out = run_sobol(root, sobol_flags + [ "-conf", "nowhere" ])
+    assert "No conformations for water: there is no file" in out
+    assert not os.path.exists(root / sapt_lot / "dimer-sobol" / pair)
+    # Conformations with other atoms
+    write_water_conformations(root, 2)
+    path = root / "conf" / "monomer" / "water.sdf"
+    with open(path, "r") as inf:
+        lines = inf.read().splitlines()
+    last  = max([ i for i in range(len(lines)) if " H  " in lines[i] ])
+    lines[last] = lines[last].replace(" H  ", " F  ")
+    with open(path, "w") as outf:
+        outf.write("\n".join(lines) + "\n")
+    out = run_sobol(root, sobol_flags + [ "-conf" ])
+    assert "%s: the conformations of water do not all have the same atoms in the same order, see water_0001" % pair in out
+    assert not os.path.exists(root / sapt_lot / "dimer-sobol" / pair)
