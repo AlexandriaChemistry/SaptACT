@@ -686,6 +686,8 @@ def test_random_orientations():
     '''The random orientations of the compounds in a dimer scan are
     uniform: none is more likely than another.'''
     import math, random
+    # run_calcs.py needs the modules of ACT-utilities
+    pytest.importorskip("mol_csv_api")
     sys.path.insert(0, saptact)
     import run_calcs as rc
     random.seed(20261219)
