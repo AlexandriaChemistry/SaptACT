@@ -90,7 +90,7 @@ Then, you can run the script
 ./run_calcs.py -v -ncore 32 -hours 48 -method sapt2+ -basis aug-cc-pvdz -dimers sample.dat -ndist 3 -mindist 0.95 -maxdist 1.05 -norient 4 
 ```
 This will create a subdirectory method-basisset/dimer-scans in which you find the results sorted by dimer name.
-The above command line will generate 4 sets of random rotations of the two molecules and place them at three distances along
+The above command line will generate 4 sets of random rotations of the two molecules, with all orientations equally likely, and place them at three distances along
 the vector connecting the nearest two atoms in the dimer. The distances are determined from the sum of the Van der Waals radii
 of the two closest atoms and then scaled by the factors indicated, in this case 0.95, 1.0, 1.05. The command should give you
 3 x 4 calculations per dimer. The level of theory is given by the -method and -basis flags, which are required; each may have more than one value.

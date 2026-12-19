@@ -1,7 +1,8 @@
 # Plan: Sobol sampling of dimer structures in run_calcs.py
 
-Status: stages 1 to 3 are in main (pull requests 55 and 57, 2026-12-19),
-stage 4 is implemented on the branch `dimer-sobol-symmetry`, stage 5 is not. Written 2026-12-19, after the decisions in section 3.
+Status: stages 1 to 4 are in main (pull requests 55, 57 and 58,
+2026-12-19), stage 5 is implemented on the branch `orient-uniform`.
+Written 2026-12-19, after the decisions in section 3.
 
 ## 1. Goal
 
@@ -259,7 +260,12 @@ Each stage is a branch and a pull request of its own.
    different, which costs some redundancy but is not wrong. See section 5.6
    for how it is done, which is not as first planned.
 5. `orient()` draws uniform orientations (C2). Independent of the other
-   stages.
+   stages. Done on the branch `orient-uniform` (2026-12-19): the angles
+   come from `random_angles()`, with the sine of beta uniform instead of
+   beta itself, and gamma over the whole circle instead of half. Checked on
+   the rotation matrix of 20,000 draws: each of its nine elements is larger
+   than 0.9 in size in 10% of the draws, where it was 7 to 29%. The
+   orientations are random still, not the same in every run.
 
 ## 7. Tests
 
