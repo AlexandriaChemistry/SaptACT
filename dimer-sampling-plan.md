@@ -141,6 +141,7 @@ adds structures.
 | `-mindist`, `-maxdist` | Range of the relative contact distance. Must be given with `-sobol`: the defaults (2.5 and 5.0) are not meant as relative values. |
 | `-chunk K` | Divide the calculations of a dimer over jobs of K directories each. Without it one job runs them all. |
 | `-nosym` | Do not use the symmetry of the compounds in the selection (section 5.6). |
+| `-minimized` | With `-conf`: the structure of each compound in COMPOUNDS is a conformation as well, the first, unless it is among the conformations already. Asked for by David van der Spoel on 2026-12-19, branch `dimer-sobol-minimized`. Stored in `sobol.json`. |
 | `-conf` | Take the structures of the compounds from the conformations in `conf/monomer`. |
 
 `-sobol` cannot be combined with `-norient`, `-ndist`, `-absdist`, `-user`,

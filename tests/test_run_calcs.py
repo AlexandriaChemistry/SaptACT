@@ -808,8 +808,8 @@ def test_sobol_dimers(root):
     with open(mydir / "sobol.json", "r") as inf:
         flags = json.load(inf)
     assert len(flags.pop("structures")) == 16
-    assert flags == { "sobol": 64, "mindist": 0.8, "maxdist": 2.0,
-                      "conformations": False, "symmetry": True, "chunk": 0 }
+    assert flags == { "sobol": 64, "mindist": 0.8, "maxdist": 2.0, "conformations": False,
+                      "minimized": False, "symmetry": True, "chunk": 0 }
     rows = sobol_rows(mydir)
     assert [ row["directory"] for row in rows ] == names
     # Different points of the sequence, not simply the first ones
@@ -958,7 +958,9 @@ def test_sobol_chunks(root):
     ( [ "-sobol", "-4", "-mindist", "0.8", "-maxdist", "2" ], "-sobol cannot be negative" ),
     ( [ "-select", "4" ], "-select works with -sobol only" ),
     ( [ "-chunk", "4" ], "-chunk works with -sobol only" ),
-    ( [ "-nosym" ], "-nosym works with -sobol only" ) ])
+    ( [ "-nosym" ], "-nosym works with -sobol only" ),
+    ( [ "-minimized", "-conf" ], "-minimized works with -sobol only" ),
+    ( sobol_flags + [ "-minimized" ], "-minimized works with -conf only" ) ])
 def test_sobol_flag_errors(root, flags, message):
     assert message in run_sobol(root, flags, expect=2)
     assert not os.path.exists(root / sapt_lot)
@@ -1166,3 +1168,69 @@ def test_sobol_symmetry_conformations(root):
         outf.write(first + "\n".join(lines) + "\n")
     out = run_sobol(root, sobol_flags + [ "-conf", "-select", "8" ])
     assert "from 2 conformations of water and 2 of water. Symmetry: up to 8 equivalent ways to number the atoms" in out
+
+def test_sobol_minimized(root):
+    '''With -minimized the structure of a compound in the directory
+    of -compounds is a conformation as well.'''
+    import json
+    mydir = root / sapt_lot / "dimer-sobol" / pair
+    write_water_conformations(root, 4)
+    flags = sobol_flags + [ "-conf", "-minimized" ]
+    out = run_sobol(root, flags)
+    assert "from 5 conformations of water and 5 of water, the minimized structures included" in out
+    with open(mydir / "sobol.json", "r") as inf:
+        stored = json.load(inf)
+    assert stored["conformations"] is True and stored["minimized"] is True
+    # It has the name of the compound and is used as often as the others
+    rows = sobol_rows(mydir)
+    for column in [ "conformation1", "conformation2" ]:
+        used = [ row[column] for row in rows ]
+        assert sorted(set(used)) == [ "water" ] + [ "water_%04d" % i for i in range(4) ]
+        assert sorted([ used.count(name) for name in set(used) ]) == [ 12, 13, 13, 13, 13 ]
+    # The first compound of such a structure is the minimized one, with
+    # its center of mass at the origin
+    sys.path.insert(0, saptact)
+    import run_calcs as rc
+    rc.elements.get_atomprops()
+    elem, xyz = rc.get_compound(str(root / "compounds"), "water", rc.elements.atomprops)
+    nmin = 0
+    for row in rows:
+        name = row["directory"]
+        mols = dimer_structure(mydir / name / (name + ".py"))
+        same = max([ abs(mols[0][i][1][m] - xyz[i][m]) for i in range(3) for m in range(3) ]) < 1e-6
+        assert same == ( row["conformation1"] == "water" )
+        nmin += 1 if same else 0
+        assert abs(relative_contact(mols) - float(row["contact"])) < 1e-5
+    assert nmin == 13
+    # Without the flag the structures would be other ones
+    before = snapshot(mydir)
+    out = run_sobol(root, sobol_flags + [ "-conf" ])
+    assert "were made in another way (minimized True instead of False, other structures of the compounds)" in out
+    assert snapshot(mydir) == before
+    run_sobol(root, flags)
+    assert snapshot(mydir) == before
+
+def test_sobol_minimized_among_conformations(root):
+    # A minimized structure that is one of the conformations is not
+    # used twice
+    compounds = root / "compounds"
+    os.makedirs(compounds)
+    write_water_conformations(root, 3)
+    with open(root / "conf" / "monomer" / "water.sdf", "r") as inf:
+        first = inf.read().split("$$$$\n")[0] + "$$$$\n"
+    with open(compounds / "water.sdf", "w") as outf:
+        outf.write(first)
+    out = run_sobol(root, sobol_flags + [ "-conf", "-minimized", "-select", "4" ])
+    assert "from 3 conformations of water and 3 of water, the minimized structures included" in out
+    # A set of structures made before there was such a flag goes on
+    import json
+    path = root / sapt_lot / "dimer-sobol" / pair / "sobol.json"
+    shutil.rmtree(root / sapt_lot)
+    run_sobol(root, sobol_flags + [ "-conf", "-select", "4" ])
+    with open(path, "r") as inf:
+        stored = json.load(inf)
+    assert stored.pop("minimized") is False
+    with open(path, "w") as outf:
+        json.dump(stored, outf)
+    out = run_sobol(root, sobol_flags + [ "-conf", "-select", "6" ])
+    assert "6 structures out of 64 Sobol points, 0 finished before, 6 to run" in out
