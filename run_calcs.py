@@ -200,7 +200,24 @@ def read_sdf_structures(filename:str)->list:
         i += 1
     return structures
 
+def random_angles()->tuple:
+    '''Angles alpha, beta and gamma for orient() that give a random
+    orientation, with all orientations equally likely. For that, alpha
+    and gamma (the rotations around x and z) are uniform between 0 and
+    2 pi, and the sine of beta (the rotation around y) is uniform
+    between -1 and 1. With beta itself uniform the orientations pile up
+    where its cosine is small: the x axis of a compound then points
+    along the line between the two compounds three times as often as
+    it should.'''
+    alpha = rnd.uniform(0, 2*math.pi)
+    beta  = math.asin(rnd.uniform(-1, 1))
+    gamma = rnd.uniform(0, 2*math.pi)
+    return alpha, beta, gamma
+
 def orient(labels:list, coords:list, alpha:float, beta:float, gamma:float):
+    '''The coordinates rotated by the angles alpha, beta and gamma
+    (radians) around the x, y and z axis. See random_angles() for a
+    random orientation.'''
     # The rotation matrix, Maple output
     #
     # Rot :=
@@ -1526,8 +1543,6 @@ while (table[ib][0]-table[ia][0]) > toler:
             print("Could not find coordinates for %s" % ( dimer["mon2"] ))
             return
         com1, com2 = compute_coms(xyz1, xyz2)
-        Pi  = math.pi
-        Pi2 = 2*Pi
         mindist = args.mindist # Angstrom or fraction
         maxdist = args.maxdist # id.
         idir    = 200
@@ -1578,8 +1593,8 @@ while (table[ib][0]-table[ia][0]) > toler:
                 # Put both compounds on the origin
                 xyz1com  = subtract_com(xyz1, com1)
                 xyz2com  = subtract_com(xyz2, com2)
-                xyz1ori0 = orient(label1, xyz1com, rnd.uniform(0, Pi2), rnd.uniform(0, Pi2), rnd.uniform(0, Pi))
-                xyz2ori0 = orient(label2, xyz2com, rnd.uniform(0, Pi2), rnd.uniform(0, Pi2), rnd.uniform(0, Pi))
+                xyz1ori0 = orient(label1, xyz1com, *random_angles())
+                xyz2ori0 = orient(label2, xyz2com, *random_angles())
                 dist_vec = [ 0, 0, 1 ]
                 
                 # Loop over distances
@@ -1597,8 +1612,6 @@ while (table[ib][0]-table[ia][0]) > toler:
                         if self.verbose:
                             print(f"xyz1ori {xyz1ori} xyz2ori {xyz2ori} xyz2ori0 {xyz2ori0}")
                     else:
-                        #xyz1ori = orient(label1, xyz1com, rnd.uniform(0, Pi2), rnd.uniform(0, Pi2), rnd.uniform(0, Pi))
-                        #xyz2ori = orient(label2, xyz2com, rnd.uniform(0, Pi2), rnd.uniform(0, Pi2), rnd.uniform(0, Pi))
                         rel_dist = 0
                         while rel_dist < dist_frac:
                             # Shift all atoms in compound 2 by delta in the Z direction

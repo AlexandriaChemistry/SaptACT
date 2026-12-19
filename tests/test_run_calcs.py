@@ -682,6 +682,50 @@ def test_default_compounds(root):
     com = [ sum([ { "O": 16.0, "H": 1.0 }[elem[i]]*coords[i][m] for i in range(3) ])/18.0 for m in range(3) ]
     assert max([ abs(c) for c in com ]) < 1e-9
 
+def test_random_orientations():
+    '''The random orientations of the compounds in a dimer scan are
+    uniform: none is more likely than another.'''
+    import math, random
+    sys.path.insert(0, saptact)
+    import run_calcs as rc
+    random.seed(20261219)
+    unit  = [ [ 1.0, 0.0, 0.0 ], [ 0.0, 1.0, 0.0 ], [ 0.0, 0.0, 1.0 ] ]
+    ndraw = 20000
+    large = [ [ 0 ]*3 for i in range(3) ]
+    trace = [ 0.0, 0.0 ]
+    for k in range(ndraw):
+        alpha, beta, gamma = rc.random_angles()
+        assert 0 <= alpha <= 2*math.pi and -math.pi/2 <= beta <= math.pi/2 and 0 <= gamma <= 2*math.pi
+        # The rotation matrix: what becomes of the three axes
+        rot = rc.orient([], unit, alpha, beta, gamma)
+        if k < 100:
+            # A rotation: the axes stay perpendicular unit vectors,
+            # right-handed
+            for i in range(3):
+                for j in range(3):
+                    dot = sum([ rot[i][m]*rot[j][m] for m in range(3) ])
+                    assert abs(dot - ( 1 if i == j else 0 )) < 1e-12
+            det = sum([ rot[0][i]*( rot[1][(i+1)%3]*rot[2][(i+2)%3] - rot[1][(i+2)%3]*rot[2][(i+1)%3] )
+                        for i in range(3) ])
+            assert abs(det - 1) < 1e-12
+        for i in range(3):
+            for j in range(3):
+                large[i][j] += 1 if abs(rot[i][j]) > 0.9 else 0
+        mine = rot[0][0] + rot[1][1] + rot[2][2]
+        trace[0] += mine
+        trace[1] += mine*mine
+    # Every component of every axis is uniform between -1 and 1 then,
+    # so one in ten is larger than 0.9 in size (standard deviation of
+    # the fraction 0.002). It was between 0.07 and 0.29 with the angle
+    # beta itself uniform.
+    for i in range(3):
+        for j in range(3):
+            assert abs(large[i][j]/ndraw - 0.1) < 0.01, ( i, j )
+    # and the trace, 1 + 2 cos(angle of rotation), has mean 0 and
+    # mean square 1
+    assert abs(trace[0]/ndraw) < 0.03
+    assert abs(trace[1]/ndraw - 1) < 0.04
+
 # ----------------------------------------------------------------------
 # Structures of dimers from a Sobol sequence
 # ----------------------------------------------------------------------
