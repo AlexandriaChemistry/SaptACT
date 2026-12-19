@@ -148,10 +148,18 @@ conformations of each structure. Both compounds need a file with conformations, 
 a dimer for which one is missing is skipped with a message. The selection with -select compares the distances between the
 atoms of the two compounds only, not those within a compound.
 
-The conformations do not include the minimized structure of a compound, the one in *COMPOUNDS*. Add the flag -minimized to
-use that as well: it is then one more conformation of each compound, as likely to be used as each of the others, and has the
-name of the compound in *sobol.csv*. With 99 conformations in the file, one in a hundred structures of a dimer has the first
-compound in its minimized structure, and as many the second.
+The conformations do not include the minimized structure of a compound, the one in *COMPOUNDS*. Which structures of the
+compounds the dimers are made of is your choice:
+
+| Flags | Structures of the compounds |
+|---|---|
+| -sobol, or -sobol -minimized | the minimized structures only |
+| -sobol -conf | the conformations only |
+| -sobol -conf -minimized | the conformations and the minimized structures |
+
+With -conf -minimized the minimized structure is one more conformation of each compound, as likely to be used as each of the
+others, and has the name of the compound in *sobol.csv*. With 99 conformations in the file, one in a hundred structures of a
+dimer has the first compound in its minimized structure, and as many the second.
 
 Many structures are the same but for the numbering of the atoms: a water molecule with its two hydrogens exchanged, or
 the two molecules of a water dimer taking each other's place. The selection treats such structures as the same one, so that

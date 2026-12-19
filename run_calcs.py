@@ -1695,7 +1695,9 @@ while (table[ib][0]-table[ia][0]) > toler:
             radii.append([ 10*vdwdict[ll] for ll in label ])
         flags = { "sobol": self.sobol, "mindist": self.mindist,
                   "maxdist": self.maxdist, "conformations": self.confdir is not None,
-                  "minimized": self.minimized,
+                  # Without -conf there are none but the minimized ones,
+                  # with or without the flag
+                  "minimized": self.minimized and self.confdir is not None,
                   "structures": structures_checksum(labels, coords),
                   "symmetry": self.symmetry }
         # The directory may have been made in another way
@@ -2312,8 +2314,6 @@ def check_sobol_args(parser, args):
                                         ( "-freq", args.frequency ) ] if value ]
     if len(other) > 0:
         parser.error("-sobol cannot be combined with %s" % " and ".join(other))
-    if args.minimized and args.conformations is None:
-        parser.error("-minimized works with -conf only: without -conf the minimized structures are used anyway")
     if args.mindist is None or args.maxdist is None:
         parser.error("-sobol needs -mindist and -maxdist, the range of the relative contact distance, for instance 0.8 and 2")
     if not 0 < args.mindist <= args.maxdist:
@@ -2374,7 +2374,7 @@ orientations and distances evenly, see that flag.
     parser.add_argument("-norient", "--norient", help="Number of dimer orientation to compute, see help text. Default "+str(norient), type=int, default=None)
     parser.add_argument("-sobol", "--sobol", help="With -dimers: make structures of each dimer from this many points of a Sobol sequence, which covers the directions, the orientations and the distances evenly and is the same every time; powers of two cover best. The structures of the compounds are those in the directory of -compounds, or with -conf their conformations: the Sobol point then also tells which conformation of each compound a structure is made of, such that the conformations are spread evenly over the structures. The first compound is not moved, the second one is turned and put in the direction the point gives, at a relative contact distance between -mindist and -maxdist, which have to be given: the smallest distance between an atom of the one and an atom of the other compound, divided by the sum of their Van der Waals radii. The structures go into the directories 0000, 0001 and so on in method-basis/dimer-sobol/compound1#compound2, with the file sobol.csv that tells what each one is. One job per dimer, the script compound1#compound2-series.py, runs the calculations one after the other, see -chunk. Calling this script again with the same flags continues a series that was stopped: finished calculations are skipped, a series is not submitted again while its job is in the queue. Instead of -norient and -ndist. Default 0, not used", type=int, default=0)
     parser.add_argument("-select", "--select", help="With -sobol: compute only this many of the structures, those that differ most from each other in the distances between the atoms of the two compounds (farthest-point sampling). The directories are numbered in the order in which the structures are selected, hence a larger number later on adds structures to those that are there. By default all structures are computed", type=int, default=None)
-    parser.add_argument("-minimized", "--minimized", help="With -sobol and -conf: use the minimized structure of each compound, the one in the directory of -compounds, as well: it is one more conformation, the first, next to those in the file with conformations, and as likely to be used as each of those. In sobol.csv it has the name of the compound. Without -conf all structures are made of the minimized structures, without this flag", action="store_true")
+    parser.add_argument("-minimized", "--minimized", help="With -sobol: make the structures of the dimers of the minimized structure of each compound, the one in the directory of -compounds. Without -conf these are the only structures of the compounds that are used, which is also what happens without this flag. With -conf the minimized structure is used as well as the conformations: it is one more conformation, the first, next to those in the file with conformations, and as likely to be used as each of those. In sobol.csv it has the name of the compound", action="store_true")
     parser.add_argument("-nosym", "--nosym", help="With -sobol: do not use the symmetry of the compounds in the selection. By default structures that differ in the numbering of equivalent atoms only, like the two hydrogens of water or the two molecules in a dimer of one compound, are the same structure for the selection, which then covers more really different ones. The symmetry operations are taken from the structure of each compound: atoms of the same element can change places if that changes no distance within the compound by more than 0.1 Angstrom. Use this flag to continue a set of structures that was made without symmetry", action="store_true")
     parser.add_argument("-chunk", "--chunk", help="With -sobol: divide the calculations of a dimer over jobs of this many directories each, the scripts compound1#compound2-series-000.py and so on, instead of one job for all. -hours is for one such job. Do not change this number while jobs of the dimer are in the queue. Default 0, one job", type=int, default=0)
     ncores = 4
