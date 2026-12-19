@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-import argparse, copy, csv, json, os, glob, inspect, math, re, shutil, sqlite3, subprocess, sys
+import argparse, copy, csv, hashlib, json, os, glob, inspect, math, re, shutil, sqlite3, subprocess, sys
 import random as rnd
 from pathlib import Path
 # From ACT-utilities
@@ -480,9 +480,9 @@ max_sobol   = 10000
 # Decimals (Angstrom) of the coordinates of the structures made with
 # -sobol, so that they are the same wherever they are made
 sobol_decimals = 6
-# The flags that determine the structures made with -sobol, as stored
-# in sobol.json
-sobol_flags = [ "sobol", "mindist", "maxdist", "conformations" ]
+# What determines the structures made with -sobol, as stored in
+# sobol.json: the flags and a checksum of the structures of the compounds
+sobol_flags = [ "sobol", "mindist", "maxdist", "conformations", "structures" ]
 
 def sobol_module():
     '''The module that makes and selects the structures for -sobol.'''
@@ -495,6 +495,12 @@ def sobol_module():
 def rounded_coords(coords)->list:
     '''Coordinates as lists of numbers rounded to sobol_decimals.'''
     return [ [ round(float(c), sobol_decimals) + 0.0 for c in xyz ] for xyz in coords ]
+
+def structures_checksum(labels:list, coords:list)->str:
+    '''A checksum of the structures the dimers of -sobol are made of:
+    for each of the two compounds the elements and the coordinates of
+    its conformations.'''
+    return hashlib.sha256(json.dumps([ labels, coords ]).encode()).hexdigest()[:16]
 
 def read_sobol_flags(filename:str)->dict:
     '''The flags a set of structures was made with, from sobol.json,
@@ -1634,7 +1640,9 @@ while (table[ib][0]-table[ia][0]) > toler:
     def run_sobol_dimer(self, dimer, vdwdict:dict):
         '''Calculations for structures of a dimer from a Sobol sequence
         (-sobol), of which those that differ most are selected (-select),
-        see dimer_sampling.py. The structure with rank i in the selection
+        see dimer_sampling.py. With -conf the Sobol point also tells
+        which conformation of each compound a structure is made of. The
+        structure with rank i in the selection
         goes into directory i, as 0000, 0001 and so on. The calculations
         are run one after the other by one job, the series script, or with
         -chunk by one job for each part of the directories. Calculations
@@ -1643,34 +1651,61 @@ while (table[ib][0]-table[ia][0]) > toler:
         structures.'''
         ds     = sobol_module()
         pair   = dimer["pair"]
+        # For each of the two compounds the elements, the names and the
+        # coordinates of its conformations (one without -conf), and the
+        # radii of the atoms
         labels = []
+        names  = []
         coords = []
         radii  = []
         for mon in [ dimer["mon1"], dimer["mon2"] ]:
-            label, xyz = get_compound(self.compounds_dir(), mon, elements.atomprops)
-            if not label or not xyz or len(label) != len(xyz):
-                print("Could not find coordinates for %s" % mon)
-                return
+            if self.confdir is not None:
+                confs = self.conformations(mon)
+                if len(confs) == 0:
+                    return
+            else:
+                label, xyz = get_compound(self.compounds_dir(), mon, elements.atomprops)
+                if not label or not xyz or len(label) != len(xyz):
+                    print("Could not find coordinates for %s" % mon)
+                    return
+                confs = [ ( mon, label, xyz ) ]
+            label = confs[0][1]
+            for confname, conflabel, xyz in confs:
+                if conflabel != label or len(xyz) != len(label) or len(label) == 0:
+                    print("%s: the conformations of %s do not all have the same atoms in the same order, see %s" %
+                          ( pair, mon, confname ))
+                    return
             missing = sorted(set([ ll for ll in label if not ll in vdwdict ]))
             if len(missing) > 0:
                 print("%s: no Van der Waals radius for %s in %s" %
                       ( pair, ", ".join(missing), self.get_vdwradii_path() ))
                 return
             labels.append(label)
-            coords.append(rounded_coords(xyz))
+            names.append([ conf[0] for conf in confs ])
+            coords.append([ rounded_coords(conf[2]) for conf in confs ])
             # From nm to Angstrom
             radii.append([ 10*vdwdict[ll] for ll in label ])
         flags = { "sobol": self.sobol, "mindist": self.mindist,
-                  "maxdist": self.maxdist, "conformations": False }
-        # The directory may have been made with other flags
+                  "maxdist": self.maxdist, "conformations": self.confdir is not None,
+                  "structures": structures_checksum(labels, coords) }
+        # The directory may have been made in another way
         jsonfile = os.path.join(pair, "sobol.json")
         oldflags = read_sobol_flags(jsonfile)
         if oldflags is not None:
-            changed = [ ff for ff in sobol_flags if oldflags.get(ff) != flags[ff] ]
+            changed = []
+            for ff in sobol_flags:
+                if oldflags.get(ff) == flags[ff]:
+                    continue
+                if ff == "structures" and not ff in oldflags:
+                    # Written before there was a checksum
+                    continue
+                if ff == "structures":
+                    changed.append("other structures of the compounds")
+                else:
+                    changed.append("%s %s instead of %s" % ( ff, oldflags.get(ff), flags[ff] ))
             if len(changed) > 0:
-                print("%s: the structures in %s were made with other flags (%s), which gives other structures for the same directories. It is left alone, use the same flags or another directory." %
-                      ( pair, os.path.join(os.getcwd(), pair),
-                        ", ".join([ "%s %s instead of %s" % ( ff, oldflags.get(ff), flags[ff] ) for ff in changed ]) ))
+                print("%s: the structures in %s were made in another way (%s), which gives other structures for the same directories. It is left alone: use the same flags and structures, or move the directory away to start anew." %
+                      ( pair, os.path.join(os.getcwd(), pair), ", ".join(changed) ))
                 return
             if oldflags.get("chunk", 0) != self.chunk and self.sobol_jobs_queued(pair):
                 print("%s: there are jobs in the queue that were made with -chunk %s. Nothing is done until these have finished, since with another -chunk the same calculation could run twice." %
@@ -1683,10 +1718,10 @@ while (table[ib][0]-table[ia][0]) > toler:
             print("%s: %s" % ( pair, str(err) ))
             return
         try:
-            order, insert = ds.select(coords[0], cand["xyz2"], self.select)
+            order, insert = ds.select(cand["xyz1"], cand["xyz2"], self.select)
         except ValueError as err:
             # Fewer different structures than asked for: take them all
-            order, insert = ds.select(coords[0], cand["xyz2"])
+            order, insert = ds.select(cand["xyz1"], cand["xyz2"])
             print("%s: %s, all of them are used" % ( pair, str(err) ))
         if len(order) == 0:
             print("%s: no structures, the compounds do not come as close as asked for" % pair)
@@ -1712,24 +1747,32 @@ while (table[ib][0]-table[ia][0]) > toler:
         if oldflags is None or nrows <= len(order):
             with open("sobol.csv", "w", newline="") as outf:
                 writer = csv.writer(outf)
-                writer.writerow([ "directory", "sobol_index" ] + angles +
-                                [ "contact", "shift", "selection_distance" ])
+                header = ( [ "directory", "sobol_index" ] + angles +
+                           [ "contact", "shift", "selection_distance" ] )
+                if self.confdir is not None:
+                    header += [ "conformation1", "conformation2" ]
+                writer.writerow(header)
                 for rank in range(len(order)):
-                    k = order[rank]
-                    writer.writerow([ "%04d" % rank, cand["index"][k] ] +
-                                    [ "%.10g" % cand[name][k] for name in angles + [ "contact", "shift" ] ] +
-                                    [ "%.10g" % insert[rank] ])
+                    k   = order[rank]
+                    row = ( [ "%04d" % rank, cand["index"][k] ] +
+                            [ "%.10g" % cand[name][k] for name in angles + [ "contact", "shift" ] ] +
+                            [ "%.10g" % insert[rank] ] )
+                    if self.confdir is not None:
+                        row += [ names[0][cand["conf1"][k]], names[1][cand["conf2"][k]] ]
+                    writer.writerow(row)
         todo      = []
         nfinished = 0
         nother    = 0
         for rank in range(len(order)):
             k    = order[rank]
             name = ("%04d" % rank)
+            # The first compound is not moved
+            xyz1 = coords[0][cand["conf1"][k]]
             xyz2 = rounded_coords(cand["xyz2"][k])
             if os.path.isdir(name):
                 # Do not touch a calculation of another structure
                 old = script_geometry(os.path.join(name, name + ".py"))
-                new = self.dimer_geometry_lines(dimer["q1"], dimer["m1"], labels[0], coords[0],
+                new = self.dimer_geometry_lines(dimer["q1"], dimer["m1"], labels[0], xyz1,
                                                 dimer["q2"], dimer["m2"], labels[1], xyz2)
                 if old is not None and old != new:
                     print("Directory %s/%s holds another structure than Sobol point %d, it is left alone" %
@@ -1742,12 +1785,15 @@ while (table[ib][0]-table[ia][0]) > toler:
             os.makedirs(name, exist_ok=True)
             os.chdir(name)
             self.write_dimer_input(name, "sobol-%d" % cand["index"][k],
-                                   dimer["q1"], dimer["m1"], labels[0], coords[0],
+                                   dimer["q1"], dimer["m1"], labels[0], xyz1,
                                    dimer["q2"], dimer["m2"], labels[1], xyz2)
             os.chdir("..")
             todo.append(name)
         msg = ("%s: %d structures out of %d Sobol points, %d finished before, %d to run" %
                ( pair, len(order), self.sobol, nfinished, len(todo) ))
+        if self.confdir is not None:
+            msg += ", from %d conformations of %s and %d of %s" % (
+                len(coords[0]), dimer["mon1"], len(coords[1]), dimer["mon2"] )
         if nother > 0:
             msg += ", %d directories with another structure" % nother
         print(msg)
@@ -2231,8 +2277,6 @@ def check_sobol_args(parser, args):
                                         ( "-freq", args.frequency ) ] if value ]
     if len(other) > 0:
         parser.error("-sobol cannot be combined with %s" % " and ".join(other))
-    if args.conformations is not None:
-        parser.error("-sobol does not work with the conformations of -conf yet")
     if args.mindist is None or args.maxdist is None:
         parser.error("-sobol needs -mindist and -maxdist, the range of the relative contact distance, for instance 0.8 and 2")
     if not 0 < args.mindist <= args.maxdist:
@@ -2281,7 +2325,7 @@ orientations and distances evenly, see that flag.
     parser.add_argument("-min_point_distance", "--min_point_distance", help="Global minimum separation in Angstrom used to thin surviving ESP shell points. Default "+str(DEFAULT_MIN_POINT_DISTANCE), type=float, default=DEFAULT_MIN_POINT_DISTANCE)
     parser.add_argument("-freq", "--frequency", help="Compute frequencies. This will also optimize the geometry, only for monomers", action="store_true")
     confdir = os.path.join("conf", "monomer")
-    parser.add_argument("-conf", "--conformations", help="Compute the conformations of each monomer in the file compound.sdf in this directory, as written by generate_conformations.py, instead of the structure in the directory of -compounds. Without a directory "+confdir+" is used. A single job per monomer, the script compound-series.py, runs the calculations one after the other. Calling this script again with the same flags continues a series that was stopped, for instance by the time limit (-hours is for the whole series): finished calculations are skipped, the series is not submitted again while its job is in the queue.", nargs="?", const=confdir, default=None, type=str)
+    parser.add_argument("-conf", "--conformations", help="Compute the conformations of each monomer in the file compound.sdf in this directory, as written by generate_conformations.py, instead of the structure in the directory of -compounds. Without a directory "+confdir+" is used. With -dimers and -sobol the structures of a dimer are made of these conformations of its two compounds, see -sobol. A single job per monomer, the script compound-series.py, runs the calculations one after the other. Calling this script again with the same flags continues a series that was stopped, for instance by the time limit (-hours is for the whole series): finished calculations are skipped, the series is not submitted again while its job is in the queue.", nargs="?", const=confdir, default=None, type=str)
     ndist   = 1
     parser.add_argument("-ndist", "--ndist", help="Number of dimer distances to compute, see helptext. Default "+str(ndist), type=int, default=None)
     mindist = 2.5
@@ -2291,7 +2335,7 @@ orientations and distances evenly, see that flag.
     parser.add_argument("-absdist", "--absdist", help="Use the distances as absolute numbers", action="store_true")
     norient = 1
     parser.add_argument("-norient", "--norient", help="Number of dimer orientation to compute, see help text. Default "+str(norient), type=int, default=None)
-    parser.add_argument("-sobol", "--sobol", help="With -dimers: make structures of each dimer from this many points of a Sobol sequence, which covers the directions, the orientations and the distances evenly and is the same every time; powers of two cover best. The structures of the compounds are those in the directory of -compounds. The first compound is not moved, the second one is turned and put in the direction the point gives, at a relative contact distance between -mindist and -maxdist, which have to be given: the smallest distance between an atom of the one and an atom of the other compound, divided by the sum of their Van der Waals radii. The structures go into the directories 0000, 0001 and so on in method-basis/dimer-sobol/compound1#compound2, with the file sobol.csv that tells what each one is. One job per dimer, the script compound1#compound2-series.py, runs the calculations one after the other, see -chunk. Calling this script again with the same flags continues a series that was stopped: finished calculations are skipped, a series is not submitted again while its job is in the queue. Instead of -norient and -ndist. Default 0, not used", type=int, default=0)
+    parser.add_argument("-sobol", "--sobol", help="With -dimers: make structures of each dimer from this many points of a Sobol sequence, which covers the directions, the orientations and the distances evenly and is the same every time; powers of two cover best. The structures of the compounds are those in the directory of -compounds, or with -conf their conformations: the Sobol point then also tells which conformation of each compound a structure is made of, such that the conformations are spread evenly over the structures. The first compound is not moved, the second one is turned and put in the direction the point gives, at a relative contact distance between -mindist and -maxdist, which have to be given: the smallest distance between an atom of the one and an atom of the other compound, divided by the sum of their Van der Waals radii. The structures go into the directories 0000, 0001 and so on in method-basis/dimer-sobol/compound1#compound2, with the file sobol.csv that tells what each one is. One job per dimer, the script compound1#compound2-series.py, runs the calculations one after the other, see -chunk. Calling this script again with the same flags continues a series that was stopped: finished calculations are skipped, a series is not submitted again while its job is in the queue. Instead of -norient and -ndist. Default 0, not used", type=int, default=0)
     parser.add_argument("-select", "--select", help="With -sobol: compute only this many of the structures, those that differ most from each other in the distances between the atoms of the two compounds (farthest-point sampling). The directories are numbered in the order in which the structures are selected, hence a larger number later on adds structures to those that are there. By default all structures are computed", type=int, default=None)
     parser.add_argument("-chunk", "--chunk", help="With -sobol: divide the calculations of a dimer over jobs of this many directories each, the scripts compound1#compound2-series-000.py and so on, instead of one job for all. -hours is for one such job. Do not change this number while jobs of the dimer are in the queue. Default 0, one job", type=int, default=0)
     ncores = 4

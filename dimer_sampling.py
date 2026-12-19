@@ -8,6 +8,13 @@ sequence covers these six coordinates evenly and is the same every time,
 so that a set of structures can be made again, or extended: the first N
 points of a longer sequence are those of the sequence of N.
 
+A compound may come in more than one conformation. Two more coordinates
+of the Sobol point then tell which conformation of the first and which
+of the second compound a structure is made of, so that the conformations
+are spread evenly over the structures as well. These coordinates do not
+change the other six: with one conformation of each compound the
+structures are those of the six-dimensional sequence.
+
 How close the compounds come is the relative contact distance: the
 smallest value, over all pairs of an atom of the first and an atom of
 the second compound, of their distance divided by the sum of their Van
@@ -29,8 +36,11 @@ import math
 import numpy as np
 from scipy.stats import qmc
 
-# Number of coordinates of the Sobol sequence for one structure
+# Number of coordinates of the Sobol sequence for the position and the
+# orientation of the second compound
 DIMENSION = 6
+# and with the conformations of the two compounds
+DIMENSION_CONF = 8
 # Structures of which all distances between the compounds agree to this
 # many decimals (Angstrom) are the same
 DECIMALS = 5
@@ -112,6 +122,21 @@ def contact_shift(xyz1, xyz2, radii1, radii2, along, contact:float):
         return None
     return float(np.max(-proj[real] + np.sqrt(disc[real])))
 
+def conformations(xyz):
+    '''The coordinates of a compound as conformations x atoms x 3: one
+    structure (n x 3) is a single conformation.'''
+    xyz = np.asarray(xyz, dtype=float)
+    if xyz.ndim == 2:
+        xyz = xyz[None, :, :]
+    if xyz.ndim != 3 or xyz.shape[2] != 3 or xyz.shape[0] == 0 or xyz.shape[1] == 0:
+        raise ValueError("Coordinates should be given as n x 3 numbers, or as m x n x 3 for m conformations")
+    return xyz
+
+def conformation(q:float, count:int)->int:
+    '''The number of the conformation, out of count, for a Sobol
+    coordinate q.'''
+    return min(count - 1, int(q*count))
+
 def candidates(xyz1, radii1, xyz2, radii2, count:int,
                mindist:float, maxdist:float)->dict:
     '''Structures of a dimer for the first count points of the Sobol
@@ -121,55 +146,72 @@ def candidates(xyz1, radii1, xyz2, radii2, count:int,
     mass at the origin. The relative contact distance lies between
     mindist and maxdist.
 
+    The coordinates of a compound are either one structure (n x 3) or
+    a number of conformations (m x n x 3) with the atoms in the same
+    order. In the latter case the Sobol point also tells which
+    conformation is used.
+
     A point is left out if the compounds cannot have that contact
     distance in that direction, or have it only with the second
     compound on the other side of the first, as can happen when one
     passes through the other.
 
     Returns a dictionary of arrays with one entry per structure:
-    index (the number of the Sobol point, from 0), xyz2 (the
-    coordinates of the second compound, k x n2 x 3), phi, theta, alpha,
-    beta, gamma (radians), contact (the relative contact distance) and
-    shift (the distance between the two origins).'''
-    xyz1 = np.asarray(xyz1, dtype=float)
-    xyz2 = np.asarray(xyz2, dtype=float)
-    if xyz1.ndim != 2 or xyz1.shape[1] != 3 or xyz2.ndim != 2 or xyz2.shape[1] != 3:
-        raise ValueError("Coordinates should be given as n x 3 numbers")
-    if len(radii1) != len(xyz1) or len(radii2) != len(xyz2):
+    index (the number of the Sobol point, from 0), conf1 and conf2 (the
+    numbers of the conformations, from 0), xyz1 (the coordinates of the
+    first compound, k x n1 x 3), xyz2 (those of the second compound,
+    k x n2 x 3), phi, theta, alpha, beta, gamma (radians), contact (the
+    relative contact distance) and shift (the distance between the two
+    origins).'''
+    conf1 = conformations(xyz1)
+    conf2 = conformations(xyz2)
+    if len(radii1) != conf1.shape[1] or len(radii2) != conf2.shape[1]:
         raise ValueError("There should be one Van der Waals radius for each atom")
     if min(np.min(radii1), np.min(radii2)) <= 0:
         raise ValueError("Van der Waals radii have to be positive")
     if not 0 < mindist <= maxdist:
         raise ValueError("The contact distances should be positive, the lowest one first")
     names  = [ "phi", "theta", "alpha", "beta", "gamma", "contact", "shift" ]
-    result = { name: [] for name in [ "index", "xyz2" ] + names }
-    for index, q in enumerate(sobol_points(count)):
+    whole  = [ "index", "conf1", "conf2" ]
+    result = { name: [] for name in whole + [ "xyz1", "xyz2" ] + names }
+    for index, q in enumerate(sobol_points(count, DIMENSION_CONF)):
         place   = placement(q)
+        which1  = conformation(q[6], len(conf1))
+        which2  = conformation(q[7], len(conf2))
         along   = direction(place["phi"], place["theta"])
-        turned  = xyz2 @ rotation(place["alpha"], place["beta"], place["gamma"]).T
+        turned  = conf2[which2] @ rotation(place["alpha"], place["beta"], place["gamma"]).T
         contact = mindist + place["fraction"]*(maxdist - mindist)
-        shift   = contact_shift(xyz1, turned, radii1, radii2, along, contact)
+        shift   = contact_shift(conf1[which1], turned, radii1, radii2, along, contact)
         if shift is None or shift <= 0:
             continue
-        place.update({ "contact": contact, "shift": shift })
-        result["index"].append(index)
+        place.update({ "contact": contact, "shift": shift,
+                       "index": index, "conf1": which1, "conf2": which2 })
+        result["xyz1"].append(conf1[which1])
         result["xyz2"].append(turned + shift*along)
-        for name in names:
+        for name in whole + names:
             result[name].append(place[name])
-    result["index"] = np.array(result["index"], dtype=int)
-    result["xyz2"]  = np.array(result["xyz2"], dtype=float).reshape(-1, len(xyz2), 3)
+    for name in whole:
+        result[name] = np.array(result[name], dtype=int)
+    result["xyz1"]  = np.array(result["xyz1"], dtype=float).reshape(-1, conf1.shape[1], 3)
+    result["xyz2"]  = np.array(result["xyz2"], dtype=float).reshape(-1, conf2.shape[1], 3)
     for name in names:
         result[name] = np.array(result[name], dtype=float)
     return result
 
 def descriptors(xyz1, xyz2):
     '''What the selection compares structures by: for each structure
-    the distances between all atoms of the first compound (n1 x 3) and
-    all atoms of the second one (k x n2 x 3), as k x (n1 n2) numbers.'''
+    the distances between all atoms of the first compound and all atoms
+    of the second one (k x n2 x 3), as k x (n1 n2) numbers. The first
+    compound is either the same in all structures (n1 x 3) or given for
+    each of them (k x n1 x 3).'''
     xyz1 = np.asarray(xyz1, dtype=float)
     xyz2 = np.asarray(xyz2, dtype=float)
-    dist = np.linalg.norm(xyz1[None, :, None, :] - xyz2[:, None, :, :], axis=3)
-    return dist.reshape(len(xyz2), xyz1.shape[0]*xyz2.shape[1])
+    if xyz1.ndim == 2:
+        xyz1 = xyz1[None, :, :]
+    elif len(xyz1) != len(xyz2):
+        raise ValueError("There should be as many structures of the first as of the second compound")
+    dist = np.linalg.norm(xyz1[:, :, None, :] - xyz2[:, None, :, :], axis=3)
+    return dist.reshape(len(xyz2), xyz1.shape[1]*xyz2.shape[1])
 
 def unique_rows(values, decimals:int=DECIMALS):
     '''The numbers of the rows that differ from all rows before them
@@ -226,8 +268,9 @@ def farthest_points(features, count:int)->tuple:
 
 def select(xyz1, xyz2, count:int=None)->tuple:
     '''The count structures that differ most, out of those with the
-    first compound at xyz1 (n1 x 3) and the second one at xyz2
-    (k x n2 x 3). Structures that are the same as an earlier one are
+    first compound at xyz1 (n1 x 3, or k x n1 x 3 if it is not the same
+    in all structures) and the second one at xyz2 (k x n2 x 3).
+    Structures that are the same as an earlier one are
     left out first. Without count all remaining structures are
     returned. Returns the numbers of the structures in the order in
     which they were chosen, and for each the distance (in the scaled

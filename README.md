@@ -124,7 +124,7 @@ The calculations go into *method-basisset/dimer-sobol/compound1#compound2*, in t
 order in which the structures were selected. Next to them you find
 * *sobol.csv*, a table with the Sobol point, the angles, the relative contact distance and the shift (Angstrom) of each
   structure. The Sobol point is also the remark of the calculation (*sobol-17*),
-* *sobol.json*, the flags the structures were made with,
+* *sobol.json*, the flags the structures were made with and a checksum of the structures of the two compounds,
 * *compound1#compound2-series.py*, the job that runs the calculations of the dimer one after the other.
 
 Use -chunk to divide the calculations of a dimer over more jobs: with -chunk 50 there is a job for every 50 directories
@@ -132,10 +132,23 @@ Use -chunk to divide the calculations of a dimer over more jobs: with -chunk 50 
 
 Running the same command again continues where it stopped: calculations that have finished are skipped, and a job that is
 still in the queue is not submitted again. A larger -select adds structures and keeps those that are there, so you can start
-with few structures and extend the set later. Another -sobol, -mindist or -maxdist would give other structures for the same
-directories; the script then leaves the dimer alone and tells you so. Do not change -chunk while jobs of a dimer are in the queue.
+with few structures and extend the set later. Another -sobol, -mindist or -maxdist, or other structures of the compounds,
+would give other structures for the same directories; the script then leaves the dimer alone and tells you so. Move the
+directory of the dimer away if you want to start anew. Do not change -chunk while jobs of a dimer are in the queue.
 
-The flag cannot be combined with -norient, -ndist, -absdist, -user, -opt, -esp or -conf. It needs the Python modules numpy
+With -conf the dimers are made of the conformations of the two compounds in *conf/monomer/compound.sdf*, written by
+*generate_conformations.py* (see above), instead of the single structures in *COMPOUNDS*:
+```
+./run_calcs.py -ncore 32 -hours 48 -method sapt2+ -basis aug-cc-pvdz -dimers sample.dat -sobol 4096 -select 200 -mindist 0.8 -maxdist 2 -conf
+```
+The Sobol point then also tells which conformation of the first and which of the second compound a structure is made of, so
+that the conformations, and their combinations, are spread evenly over the candidates. The position and the orientation of
+the second compound for a point are the same with and without -conf. The table *sobol.csv* has the names of the two
+conformations of each structure. Both compounds need a file with conformations, also if there is just one, as for an atom;
+a dimer for which one is missing is skipped with a message. The selection with -select compares the distances between the
+atoms of the two compounds only, not those within a compound.
+
+The flag cannot be combined with -norient, -ndist, -absdist, -user, -opt or -esp. It needs the Python modules numpy
 and scipy (*conda install -c conda-forge scipy*). The code that makes and selects the structures is in *dimer_sampling.py*; the
 method and the code it is derived from are by Julian Köngeter.
 

@@ -1,8 +1,8 @@
 # Plan: Sobol sampling of dimer structures in run_calcs.py
 
-Status: stage 1 is implemented on the branch `dimer-sampling` and stage 2
-on the branch `dimer-sobol-run-calcs` (2026-12-19), the other stages are
-not. Written 2026-12-19, after the decisions in section 3.
+Status: stages 1 and 2 are in main (pull request 55, 2026-12-19), stage 3
+is implemented on the branch `dimer-sobol-conformations`, stages 4 and 5
+are not. Written 2026-12-19, after the decisions in section 3.
 
 ## 1. Goal
 
@@ -140,7 +140,7 @@ adds structures.
 | `-select M` | Keep the M candidates that differ most. Without it all are kept. |
 | `-mindist`, `-maxdist` | Range of the relative contact distance. Must be given with `-sobol`: the defaults (2.5 and 5.0) are not meant as relative values. |
 | `-chunk K` | Divide the calculations of a dimer over jobs of K directories each. Without it one job runs them all. |
-| `-conf` | Take the structures of the compounds from the conformations in `conf/monomer` (stage 3). |
+| `-conf` | Take the structures of the compounds from the conformations in `conf/monomer`. |
 
 `-sobol` cannot be combined with `-norient`, `-ndist`, `-absdist`, `-user`,
 `-opt`, `-esp` or `-freq`.
@@ -154,10 +154,11 @@ dimers that `molprop_writer.py` reads. Four digits allow 10,000 structures
 per dimer.
 
 Each dimer directory gets a file `sobol.json` with the flags used (N,
-mindist, maxdist, whether `-conf`, and the chunk size), and a file
+mindist, maxdist, whether `-conf`, and the chunk size) and a checksum of
+the structures of the two compounds, and a file
 `sobol.csv` with one line per selected structure: directory, Sobol index,
 the angles, s, r and the distance to the structures selected before it;
-with stage 3 the names of the conformations as well. The job script carries
+with `-conf` the names of the two conformations as well. The job script carries
 the Sobol index as its remark (`sobol-<index>`), which ends up in the
 results. The coordinates are rounded to 1e-6 Angstrom before they are
 written, so that a second run compares equal numbers.
@@ -179,10 +180,12 @@ written, so that a second run compares equal numbers.
   structure alone, as the monomer series does. `write_dimer_input` gets a
   function for the geometry lines, as `geometry_lines` for monomers, so that
   the comparison uses what is written.
-- A second run with another N, mindist or maxdist would select other
-  structures for the same ranks. `run_calcs.py` compares the flags with
-  `sobol.json` and, if they differ, leaves that dimer alone with a message
-  and goes on with the other dimers. A smaller `-select` than before works
+- A second run with another N, mindist or maxdist, with or without `-conf`
+  where the first was not, or with other structures of the compounds (a new
+  set of conformations, an updated structure in COMPOUNDS) would select
+  other structures for the same ranks. `run_calcs.py` compares the flags and
+  the checksum of the structures with `sobol.json` and, if they differ,
+  leaves that dimer alone with a message and goes on with the other dimers. A smaller `-select` than before works
   on the first structures only and keeps the longer `sobol.csv`.
 - If there are fewer different structures than `-select` asks for, all of
   them are used, with a message.
@@ -195,7 +198,15 @@ Each stage is a branch and a pull request of its own.
 2. `-sobol` and `-select` in `run_calcs.py`: directories, `sobol.json`,
    `sobol.csv`, series job, `-chunk`, `sobol` in `results_db.py` and
    `molprop_writer.py`, README.
-3. `-conf` with `-sobol`: flexible monomers.
+3. `-conf` with `-sobol`: flexible monomers. The sequence has eight
+   coordinates, of which the last two give the conformations; the first six
+   are those of the sequence of six, so the placement for a point does not
+   depend on `-conf`. With n conformations and N a multiple of n points
+   each conformation is used N/n times. A dimer of which a compound has no
+   file with conformations is skipped with a message. The descriptor of the
+   selection stays the distances between the atoms of the two compounds:
+   with the distances within the compounds added, farthest-point sampling
+   would prefer the most distorted conformations.
 4. Symmetry: the descriptor is made the same for structures that differ by
    an exchange of equivalent atoms, or of the two compounds of a homodimer
    such as water#water. Uses `symmetry_permutations` of
@@ -224,7 +235,10 @@ Each stage is a branch and a pull request of its own.
 - `results_db.py` and the molprop writer read `dimer-sobol` as they read
   `dimer-scans`.
 - The combinations of flags that are not allowed give a message.
-- Stage 3: the conformations in the scripts are those in `sobol.csv`.
+- Stage 3: the conformations in the scripts are those in `sobol.csv`; they
+  and their combinations are used equally often; one conformation gives the
+  structures made without `-conf`; other conformations than before are
+  refused.
 - Stage 4: the descriptor of water#water does not change when the hydrogens
   of one water or the two waters are exchanged.
 

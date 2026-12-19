@@ -243,3 +243,62 @@ def test_select_duplicates():
     with pytest.raises(ValueError):
         ds.select(water, double, nxyz + 1)
     assert len(ds.select(water, np.zeros(( 0, len(ammonia), 3 )))[0]) == 0
+
+def water_conformations(count:int):
+    # Conformations that differ in the bond lengths
+    return np.array([ water*(1 + 0.03*i) for i in range(count) ])
+
+def test_candidates_conformations():
+    conf1  = water_conformations(4)
+    conf2  = np.array([ ammonia*(1 + 0.02*i) for i in range(8) ])
+    result = ds.candidates(conf1, water_radii, conf2, ammonia_radii, 64, 0.8, 2.0)
+    assert len(result["index"]) == 64
+    assert result["xyz1"].shape == ( 64, 3, 3 ) and result["xyz2"].shape == ( 64, 4, 3 )
+    # The conformations and their combinations are spread evenly
+    assert np.array_equal(np.bincount(result["conf1"]), [ 16 ]*4)
+    assert np.array_equal(np.bincount(result["conf2"]), [ 8 ]*8)
+    assert len(set(zip(result["conf1"], result["conf2"]))) == 32
+    for k in range(64):
+        which1, which2 = result["conf1"][k], result["conf2"][k]
+        # The first compound is not moved, the second one is turned
+        # and moved as a whole
+        assert np.array_equal(result["xyz1"][k], conf1[which1])
+        mine = result["xyz2"][k]
+        for i in range(4):
+            for j in range(i):
+                assert abs(np.linalg.norm(mine[i] - mine[j]) -
+                           np.linalg.norm(conf2[which2][i] - conf2[which2][j])) < 1e-10
+        assert abs(ds.relative_contact(result["xyz1"][k], mine, water_radii, ammonia_radii) -
+                   result["contact"][k]) < 1e-10
+    # The position and the orientation are those without conformations
+    rigid = water_ammonia(64)
+    for name in [ "phi", "theta", "alpha", "beta", "gamma", "contact" ]:
+        assert np.array_equal(result[name], rigid[name])
+
+def test_candidates_one_conformation():
+    # One conformation is the same as one structure
+    rigid = water_ammonia(64)
+    assert np.array_equal(rigid["conf1"], [ 0 ]*64) and np.array_equal(rigid["conf2"], [ 0 ]*64)
+    result = ds.candidates(water[None], water_radii, ammonia[None], ammonia_radii, 64, 0.8, 2.0)
+    for name in rigid:
+        assert np.array_equal(result[name], rigid[name]), name
+    for bad in [ np.zeros(( 0, 3, 3 )), np.zeros(( 2, 2, 3, 3 )), np.zeros(( 2, 3, 2 )) ]:
+        with pytest.raises(ValueError):
+            ds.candidates(bad, water_radii, ammonia, ammonia_radii, 4, 0.8, 2.0)
+
+def test_conformation():
+    assert [ ds.conformation(q, 4) for q in [ 0.0, 0.24, 0.25, 0.5, 0.99 ] ] == [ 0, 0, 1, 2, 3 ]
+    assert ds.conformation(1.0, 4) == 3 and ds.conformation(0.7, 1) == 0
+
+def test_select_conformations():
+    conf1  = water_conformations(4)
+    result = ds.candidates(conf1, water_radii, ammonia, ammonia_radii, 64, 0.8, 2.0)
+    desc   = ds.descriptors(result["xyz1"], result["xyz2"])
+    assert desc.shape == ( 64, 12 )
+    for k in [ 0, 17, 63 ]:
+        assert np.allclose(desc[k], ds.descriptors(result["xyz1"][k], result["xyz2"][k:k+1])[0])
+    order, insert = ds.select(result["xyz1"], result["xyz2"], 8)
+    assert len(set(order)) == 8
+    assert np.array_equal(order, ds.select(result["xyz1"], result["xyz2"], 16)[0][:8])
+    with pytest.raises(ValueError):
+        ds.descriptors(result["xyz1"][:5], result["xyz2"])
