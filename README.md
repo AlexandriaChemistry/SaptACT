@@ -258,6 +258,17 @@ Calculations that are in the database already are skipped, so you can run the co
 calculations have finished. No file in the directories is changed or removed. With the flag -write_json the
 *results.json* files are written to the directories too.
 
+A calculation that did not finish is not added, and gets no *results.json*: a job that stopped halfway
+leaves a log file with the energy and the structure of the last step it made, which are not the result.
+The log file has to show the end of the calculation: the final geometry of an optimization, the variables
+that the job prints when the potential of an ESP calculation is done, the gradient of a single point
+calculation (*run_calcs.py* always computes the forces), all the energy terms of a SAPT calculation.
+An optimization, also the one before the potential in an ESP calculation, has to end with SCF iterations
+that converged. A calculation of a single atom with *run_calcs.py --esp* therefore needs --fixed_geometry,
+since the optimization of one atom stops with an error.
+With -write_json, a *results.json* that an earlier version of the script wrote for such a calculation is
+renamed to *results.json.failed*.
+
 Two more flags of this command change what is there, in the database or on disk:
 - With -update a calculation that is in the database already is replaced if its log file, input script,
   output file or ESP files on disk differ from those in the database, provided that the new log file is correct.
@@ -327,6 +338,20 @@ To remove calculations from a database:
 ```
 The script shows how many calculations match and asks for confirmation before it removes them.
 Files on disk are not touched.
+
+Databases made before 21 December 2026 may hold calculations that did not finish, see above. To find and
+remove them:
+```
+./results_db.py remove mydata.db -failed -dry_run -ncore 8
+./results_db.py remove mydata.db -failed -dir . -ncore 8
+```
+The stored log files are read again for this. The first command only counts the calculations that did not
+finish, the second one removes them after confirmation; both list them with the reason in the file
+*failed.log*. A selection, like -type monomer-esp, limits the check to those calculations. With -dir the
+*results.json* files of the removed calculations in the directories below that directory are renamed to
+*results.json.failed*: as long as *results.json* is there, *run_calcs.py* takes the calculation for
+finished and does not run it again. A calculation without a stored log file cannot be checked and is kept.
+Make a new molprop file afterwards.
 
 To get the files of calculations back in the directory layout of *run_calcs.py*:
 ```
