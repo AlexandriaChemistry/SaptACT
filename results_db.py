@@ -1856,6 +1856,8 @@ def cmd_remove(args):
         raise DBError("Please select what to remove, with -method, -basis, -type, -system, -index or -sel. To remove all calculations use -system '*', to remove those that did not finish -failed.")
     if args.dir is not None and not args.failed:
         raise DBError("The flag -dir goes with -failed")
+    if args.dry_run and not args.failed:
+        raise DBError("The flag -dry_run goes with -failed. Without -failed the script shows what the selection matches and asks before it removes anything.")
     con = open_db(args.database, readonly=args.dry_run)
     try:
         if args.failed:
@@ -1884,7 +1886,11 @@ def cmd_remove(args):
         if args.dry_run:
             print("These %d calculations would be removed from %s, nothing was changed" % ( len(calcs), args.database ))
             return
-        if not args.yes and not confirm("Remove these %d calculations from %s?" % ( len(calcs), args.database )):
+        # With -failed there is no question: what is removed does not
+        # depend on what the user typed, -dry_run shows it beforehand,
+        # and reading all the log files is typically done in a batch
+        # job, where nobody can answer
+        if not args.failed and not args.yes and not confirm("Remove these %d calculations from %s?" % ( len(calcs), args.database )):
             print("Nothing is removed")
             return
         nremoved = remove_calcs(con, [ row[0] for row in calcs ])
@@ -2040,6 +2046,8 @@ def confirm(question:str)->bool:
     try:
         answer = input(question + " (yes/no) ")
     except EOFError:
+        # No terminal, for instance in a batch job
+        print("\nThere is nobody to answer this question here, please use -yes to go on without it")
         answer = ""
     return answer.strip().lower() == "yes"
 
@@ -2179,16 +2187,16 @@ def parse_args():
     p.set_defaults(func=cmd_sql)
 
     p = sub.add_parser("remove", help="Remove calculations from a database",
-                       description="Remove the selected calculations with their files and energies from the database, after showing how many there are and asking for confirmation. With -failed the calculations that did not finish are removed. Files on disk are not touched, unless -dir is given.")
+                       description="Remove the selected calculations with their files and energies from the database, after showing how many there are and asking for confirmation. With -failed the calculations that did not finish are removed, without a question: use -dry_run to see them first. Files on disk are not touched, unless -dir is given.")
     p.add_argument("database", metavar="DATABASE", help="The database")
     add_selection_args(p)
-    p.add_argument("-failed", "--failed", help="Remove only the calculations, of the selection or else of the whole database, that did not finish: those of which the stored log file does not show the end of the calculation. An earlier version added such calculations with the energy and structure of the last step of the job. The log files are read again for this, which needs the Python modules of ACT-utilities.", action="store_true")
+    p.add_argument("-failed", "--failed", help="Remove only the calculations, of the selection or else of the whole database, that did not finish: those of which the stored log file does not show the end of the calculation. An earlier version added such calculations with the energy and structure of the last step of the job. The log files are read again for this, which needs the Python modules of ACT-utilities. There is no question before they are removed, such that this works in a batch job; -dry_run shows them first.", action="store_true")
     p.add_argument("-dir", "--dir", help="With -failed: rename %s of the calculations that are removed, in their directories below the directory METHOD-BASIS in this directory, to %s%s. As long as that file is there run_calcs.py takes the calculation for finished and does not run it again." % ( results_json, results_json, failed_ending ), type=str, default=None)
-    p.add_argument("-dry_run", "--dry_run", help="Only show what would be removed", action="store_true")
+    p.add_argument("-dry_run", "--dry_run", help="With -failed: only show and list what would be removed", action="store_true")
     p.add_argument("-ncore", "--ncore", help="Number of cores to read log files with for -failed, default %d" % default_ncore, type=int, default=default_ncore)
     defflog = "failed.log"
     p.add_argument("-log", "--log", help="File for the list of calculations that did not finish, with the reason for each, default "+defflog, type=str, default=defflog)
-    p.add_argument("-yes", "--yes", help="Do not ask for confirmation", action="store_true")
+    p.add_argument("-yes", "--yes", help="Do not ask for confirmation, for instance in a batch job. Not needed with -failed", action="store_true")
     p.add_argument("-compact", "--compact", help="Rewrite the database file afterwards to make it smaller. Without this the space is reused by calculations that are added later.", action="store_true")
     p.set_defaults(func=cmd_remove)
 
