@@ -843,6 +843,7 @@ print("Memory for Psi4 %.1f GB" % ( psi4_mem/1.0e9 ), flush=True)
         if jobname:
             outf.write("#SBATCH -J %s\n" % jobname)
         sn = "SNIC_RESOURCE"
+        hn = "HOSTNAME"
         if sn in os.environ:
             outf.write("#SBATCH -A naiss2025-3-3\n")
             if os.environ[sn] == "dardel":
@@ -850,6 +851,10 @@ print("Memory for Psi4 %.1f GB" % ( psi4_mem/1.0e9 ), flush=True)
                 if self.ncores == 128:
                     partition = "main"
                 outf.write(f"#SBATCH -p {partition}\n")
+        elif hn in os.environ and "arrhenius" in os.environ[hn]:
+            outf.write("#SBATCH -A naiss2025-3-3-cpu\n")
+            partition = "cpu"
+            outf.write(f"#SBATCH -p {partition}\n")
         else:
             outf.write("#SBATCH -p CLUSTER,CLUSTER-AMD\n")
 
