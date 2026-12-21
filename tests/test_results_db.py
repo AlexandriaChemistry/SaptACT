@@ -2283,3 +2283,339 @@ def test_command_line_remove_failed(tree, db, tmp_path):
     # Nothing is left to remove
     run = run_script([ "remove", "test.db", "-failed" ], cwd)
     assert run.returncode == 0 and "0 calculations did not finish" in run.stdout and "Nothing is removed" in run.stdout
+
+# ----------------------------------------------------------------------
+# Structure files
+# ----------------------------------------------------------------------
+
+water_sdf = '''water
+  test                3D
+reference structure
+  3  2  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.1173 O   0  0  0  0  0  0  0  0  0  0  0  0
+    0.0000    0.7572   -0.4692 H   0  0  0  0  0  0  0  0  0  0  0  0
+    0.0000   -0.7572   -0.4692 H   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  3  1  1  0  0  0  0
+M  END
+$$$$
+'''
+# Not a real compound: charges in the atom block and bond orders
+charged_sdf = '''charged
+  test                3D
+
+  4  3  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 N   0  3  0  0  0  0  0  0  0  0  0  0
+    1.2000    0.0000    0.0000 O   0  5  0  0  0  0  0  0  0  0  0  0
+   -0.6000    1.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0
+   -0.6000   -1.0000    0.0000 Cl  0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  1  3  2  0  0  0  0
+  1  4  1  0  0  0  0
+M  END
+$$$$
+'''
+
+def compounds_dir(tmp_path, files:dict)->str:
+    '''A directory with reference structures.'''
+    cdir = str(tmp_path / "compounds")
+    os.makedirs(cdir, exist_ok=True)
+    for name, text in files.items():
+        with open(os.path.join(cdir, name + ".sdf"), "w") as outf:
+            outf.write(text)
+    return cdir
+
+def sdf_records(path:str)->list:
+    '''The records of an sdf file as dictionaries with the title, the
+    comment, the atoms as ( element, x, y, z ), the bonds as
+    ( atom, atom, order ) counted from 1, the charge lines and the
+    data items.'''
+    with open(path, "r") as inf:
+        text = inf.read()
+    assert text.endswith("$$$$\n")
+    records = []
+    for part in text.split("$$$$\n")[:-1]:
+        lines = part.splitlines()
+        natom, nbond = int(lines[3][0:3]), int(lines[3][3:6])
+        assert lines[3].endswith("V2000") and lines[1][20:22] == "3D"
+        rec = { "title": lines[0], "comment": lines[2], "atoms": [], "bonds": [], "charges": [], "items": {} }
+        for line in lines[4:4+natom]:
+            rec["atoms"].append(( line[31:34].strip(), float(line[0:10]), float(line[10:20]), float(line[20:30]) ))
+        for line in lines[4+natom:4+natom+nbond]:
+            rec["bonds"].append(( int(line[0:3]), int(line[3:6]), int(line[6:9]) ))
+        rest = lines[4+natom+nbond:]
+        end  = rest.index("M  END")
+        rec["charges"] = rest[:end]
+        for i, line in enumerate(rest):
+            if line.startswith(">  <"):
+                rec["items"][line[4:-1]] = rest[i+1]
+        records.append(rec)
+    return records
+
+def test_read_sdf_bonds(tmp_path):
+    cdir = compounds_dir(tmp_path, { "water": water_sdf, "charged": charged_sdf,
+                                     "lines": charged_sdf.replace("M  END", "M  CHG  2   1   1   3  -1\nM  END"),
+                                     "v3000": water_sdf.replace("V2000", "V3000"),
+                                     "short": "\n".join(water_sdf.splitlines()[:6]) + "\n",
+                                     "wrong": water_sdf.replace("  3  1  1  0", "  3  7  1  0") })
+    elem, bonds, charges = rdb.read_sdf_bonds(os.path.join(cdir, "water.sdf"))
+    assert elem == [ "O", "H", "H" ] and bonds == [ ( 0, 1, 1 ), ( 0, 2, 1 ) ] and charges == {}
+    elem, bonds, charges = rdb.read_sdf_bonds(os.path.join(cdir, "charged.sdf"))
+    assert elem == [ "N", "O", "O", "Cl" ]
+    assert bonds == [ ( 0, 1, 1 ), ( 0, 2, 2 ), ( 0, 3, 1 ) ]
+    assert charges == { 0: 1, 1: -1 }
+    # The charge lines replace the charges of the atom block
+    assert rdb.read_sdf_bonds(os.path.join(cdir, "lines.sdf"))[2] == { 0: 1, 2: -1 }
+    for name in [ "v3000", "short", "wrong", "absent" ]:
+        assert rdb.read_sdf_bonds(os.path.join(cdir, name + ".sdf")) is None
+
+def test_structures_sdf(tree, db, tmp_path):
+    add_all(db, tree)
+    con  = rdb.open_db(db)
+    cdir = compounds_dir(tmp_path, { "water": water_sdf })
+    out  = str(tmp_path / "water.sdf")
+    summary = rdb.write_structures(con, { "method": [ "MP2" ] }, out, cdir)
+    assert summary["written"] == 2 and summary["systems"] == 1 and summary["skipped"] == []
+    assert summary["file"] == { "water" } and summary["distance"] == set()
+    records = sdf_records(out)
+    assert len(records) == 2
+    refs = [ reference(os.path.join("MP2-aug-cc-pvtz", "monomer-opt", "water", "0000")),
+             reference(os.path.join("MP2-aug-cc-pvtz", "monomer-sp", "water", "0401")) ]
+    low  = min([ ref["energies"]["energy"] for ref in refs ])
+    for rec, ref, calctype, index in zip(records, refs, [ "monomer-opt", "monomer-sp" ], [ "0000", "0401" ]):
+        atoms = ref["mols"][0]["atoms"]
+        assert rec["title"] == "water" and len(rec["atoms"]) == len(atoms) == 3
+        for mine, theirs in zip(rec["atoms"], atoms):
+            assert mine[0] == theirs["elem"]
+            assert mine[1:] == pytest.approx(theirs["coords"], abs=5.1e-5)
+        # The bonds of the reference structure, in all structures
+        assert rec["bonds"] == [ ( 1, 2, 1 ), ( 1, 3, 1 ) ] and rec["charges"] == []
+        items = rec["items"]
+        assert ( items["system"], items["method"], items["basis"], items["type"], items["index"] ) == \
+               ( "water", "MP2", "aug-cc-pvtz", calctype, index )
+        assert float(items["energy"]) == pytest.approx(ref["energies"]["energy"], abs=1e-9)
+        assert items["energy_unit"] == "Hartree" and items["relative_energy_unit"] == "kJ/mol"
+        assert float(items["relative_energy"]) == pytest.approx(( ref["energies"]["energy"] - low )*2625.499639, abs=1e-3)
+        assert calctype in rec["comment"] and index in rec["comment"]
+    assert sorted([ float(rec["items"]["relative_energy"]) for rec in records ])[0] == 0
+    # Without a reference structure the bonds follow from the distances
+    empty = str(tmp_path / "empty")
+    os.makedirs(empty)
+    summary = rdb.write_structures(con, { "method": [ "MP2" ] }, out, empty)
+    assert summary["file"] == set() and summary["distance"] == { "water" }
+    assert [ rec["bonds"] for rec in sdf_records(out) ] == [ [ ( 1, 2, 1 ), ( 1, 3, 1 ) ] ]*2
+    # As with a reference structure of other atoms
+    other = compounds_dir(tmp_path / "other", { "water": charged_sdf })
+    summary = rdb.write_structures(con, { "method": [ "MP2" ] }, out, other)
+    assert summary["file"] == set() and summary["distance"] == { "water" }
+    with pytest.raises(rdb.DBError, match="reference structures"):
+        rdb.write_structures(con, { "method": [ "MP2" ] }, out, str(tmp_path / "nothing"))
+    con.close()
+
+def test_structures_dimers(tree, db, tmp_path):
+    add_all(db, tree)
+    con  = rdb.open_db(db)
+    cdir = compounds_dir(tmp_path, { "water": water_sdf })
+    out  = str(tmp_path / "dimers.sdf")
+    summary = rdb.write_structures(con, { "type": [ "dimer-scans" ] }, out, cdir)
+    assert summary["written"] == 4 and summary["systems"] == 2
+    assert summary["file"] == { "water" } and summary["distance"] == { "methanol", "helium", "neon" }
+    records = sdf_records(out)
+    # In the order of the command list: by method first
+    assert [ rec["title"] for rec in records ] == [ "methanol#water" ]*3 + [ "helium#neon" ]
+    assert len(records[3]["atoms"]) == 2 and records[3]["bonds"] == []
+    for rec, index in zip(records[:3], [ "0201", "0202", "0203" ]):
+        ref   = reference(os.path.join(sapt, index))
+        atoms = [ atom for mol in ref["mols"] for atom in mol["atoms"] ]
+        assert [ atom[0] for atom in rec["atoms"] ] == [ atom["elem"] for atom in atoms ]
+        for mine, theirs in zip(rec["atoms"], atoms):
+            assert mine[1:] == pytest.approx(theirs["coords"], abs=5.1e-5)
+        # Methanol O H C H H H from the distances, water after it from its file
+        assert rec["bonds"] == [ ( 1, 2, 1 ), ( 1, 3, 1 ), ( 3, 4, 1 ), ( 3, 5, 1 ), ( 3, 6, 1 ),
+                                 ( 7, 8, 1 ), ( 7, 9, 1 ) ]
+        # No total energy in a SAPT calculation
+        assert not "energy" in rec["items"] and not "relative_energy" in rec["items"]
+        assert rec["items"]["index"] == index
+    # A pdb file has the models of one system
+    out = str(tmp_path / "dimers.pdb")
+    with pytest.raises(rdb.DBError, match="one system"):
+        rdb.write_structures(con, { "type": [ "dimer-scans" ] }, out, cdir)
+    assert not os.path.exists(out)
+    summary = rdb.write_structures(con, { "system": [ "methanol#water" ] }, out, cdir)
+    assert summary["written"] == 3
+    with open(out, "r") as inf:
+        lines = inf.read().splitlines()
+    assert lines[0] == "TITLE     methanol#water" and lines[-1] == "END"
+    assert [ line for line in lines if line.startswith("MODEL") ] == [ "MODEL        1", "MODEL        2", "MODEL        3" ]
+    assert len([ line for line in lines if line == "ENDMDL" ]) == 3
+    atoms = [ line for line in lines if line.startswith("HETATM") ]
+    assert len(atoms) == 27 and all([ len(line) == 78 for line in atoms ])
+    ref = reference(os.path.join(sapt, "0201"))
+    ref = [ atom for mol in ref["mols"] for atom in mol["atoms"] ]
+    for i, line in enumerate(atoms[:9]):
+        assert int(line[6:11]) == i + 1 and line[76:78].strip() == ref[i]["elem"]
+        assert [ float(line[30:38]), float(line[38:46]), float(line[46:54]) ] == pytest.approx(ref[i]["coords"], abs=5.1e-4)
+        # Methanol is chain A, water chain B
+        assert ( line[21], int(line[22:26]) ) == (( "A", 1 ) if i < 6 else ( "B", 2 ))
+    assert [ line[12:16] for line in atoms[:9] ] == [ " O1 ", " H1 ", " C1 ", " H2 ", " H3 ", " H4 ", " O2 ", " H5 ", " H6 " ]
+    conect = [ line for line in lines if line.startswith("CONECT") ]
+    assert conect[0] == "CONECT    1    2    3" and conect[2] == "CONECT    3    1    4    5    6"
+    assert conect[-1] == "CONECT    9    7" and len(conect) == 9
+    con.close()
+
+def test_structures_xyz_and_errors(tree, db, tmp_path):
+    add_all(db, tree)
+    con = rdb.open_db(db)
+    out = str(tmp_path / "all.xyz")
+    # No bonds, and so no reference structures, in an xyz file
+    summary = rdb.write_structures(con, {}, out, str(tmp_path / "nothing"))
+    assert summary["written"] == ncalc and summary["systems"] == 3
+    assert summary["file"] == set() and summary["distance"] == set()
+    with open(out, "r") as inf:
+        lines = inf.read().splitlines()
+    frames = []
+    while len(lines) > 0:
+        natom = int(lines[0])
+        frames.append(lines[1:2+natom])
+        lines = lines[2+natom:]
+    assert len(frames) == ncalc
+    assert sorted([ len(frame) - 1 for frame in frames ]) == [ 2, 3, 3, 3, 9, 9, 9 ]
+    ref = reference(os.path.join("MP2-aug-cc-pvtz", "monomer-opt", "water", "0000"))
+    opt = [ frame for frame in frames if frame[0].endswith("MP2-aug-cc-pvtz/monomer-opt/water/0000") ]
+    assert len(opt) == 1
+    # The energy first, as in the file an optimization writes
+    assert float(opt[0][0].split()[0]) == pytest.approx(ref["energies"]["energy"], abs=1e-9)
+    for line, atom in zip(opt[0][1:], ref["mols"][0]["atoms"]):
+        words = line.split()
+        assert words[0] == atom["elem"]
+        assert [ float(w) for w in words[1:] ] == pytest.approx(atom["coords"], abs=1e-9)
+    # A SAPT calculation has no total energy
+    assert [ frame[0] for frame in frames if frame[0].find("helium#neon") >= 0 ] == \
+           [ "sapt2+(ccd)dmp2-aug-cc-pvtz/dimer-scans/helium#neon/0200" ]
+    # The format follows from the name of the file
+    with pytest.raises(rdb.DBError, match="format"):
+        rdb.write_structures(con, {}, str(tmp_path / "all.mol2"))
+    # Nothing selected: say why
+    with pytest.raises(rdb.DBError, match="No calculations with type EPOT.*monomer-opt"):
+        rdb.write_structures(con, { "type": [ "EPOT" ] }, out)
+    con.close()
+    # A calculation without stored results is left out
+    con = rdb.open_db(db, readonly=False)
+    con.execute("DELETE FROM file WHERE kind = 'results' AND calc_id IN (SELECT id FROM calc WHERE calctype = 'monomer-sp')")
+    con.commit()
+    summary = rdb.write_structures(con, { "method": [ "MP2" ] }, out)
+    assert summary["written"] == 1 and len(summary["skipped"]) == 1
+    assert summary["skipped"][0][0] == "MP2-aug-cc-pvtz/monomer-sp/water/0401"
+    with pytest.raises(rdb.DBError, match="has a structure"):
+        rdb.write_structures(con, { "type": [ "monomer-sp" ] }, out)
+    con.close()
+
+def test_command_line_structures(tree, db, tmp_path):
+    add_all(db, tree)
+    cwd  = str(tmp_path)
+    cdir = compounds_dir(tmp_path, { "water": water_sdf })
+    run  = run_script([ "structures", "test.db", "-system", "water", "-type", "monomer-opt", "monomer-sp",
+                        "-o", "water.pdb", "-compounds", cdir ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert "Wrote the structures of 2 calculations of 1 systems to water.pdb" in run.stdout
+    assert "The bonds of 1 compounds are those of the reference structures" in run.stdout
+    with open(os.path.join(cwd, "water.pdb"), "r") as inf:
+        text = inf.read()
+    assert text.count("MODEL") == 2 and text.count("HETATM") == 6 and text.count("CONECT") == 3
+    assert "monomer-opt 0000 energy" in text and "kJ/mol above the lowest" in text
+    run  = run_script([ "structures", "test.db", "-method", "sapt2+", "-o", "dimer.sdf", "-compounds", cdir ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert "follow from the distances between the atoms" in run.stdout and "methanol" in run.stdout
+    assert len(sdf_records(os.path.join(cwd, "dimer.sdf"))) == 3
+    # Errors: no output file, another format, nothing selected
+    run  = run_script([ "structures", "test.db", "-system", "water" ], cwd)
+    assert run.returncode != 0
+    run  = run_script([ "structures", "test.db", "-system", "water", "-o", "water.gro" ], cwd)
+    assert run.returncode != 0 and ".sdf, .pdb or .xyz" in run.stderr and not "Traceback" in run.stderr
+    run  = run_script([ "structures", "test.db", "-system", "argon", "-o", "argon.sdf" ], cwd)
+    assert run.returncode != 0 and "No calculations with system argon" in run.stderr
+    assert not os.path.exists(os.path.join(cwd, "water.gro")) and not os.path.exists(os.path.join(cwd, "argon.sdf"))
+
+# ----------------------------------------------------------------------
+# Messages for a selection that matches nothing
+# ----------------------------------------------------------------------
+
+def test_selection_misses(tree, db):
+    con = rdb.open_db(db)
+    assert rdb.selection_misses(con, { "type": [ "monomer-sp" ] }) == [ "There are no calculations in the database" ]
+    con.close()
+    add_all(db, tree)
+    con  = rdb.open_db(db)
+    msgs = rdb.selection_misses(con, { "type": [ "EPOT", "monomer-sp" ], "system": [ "water" ] })
+    assert msgs == [ "No calculations with type EPOT: the types of calculation in the database are dimer-scans, monomer-esp, monomer-opt, monomer-sp" ]
+    msgs = rdb.selection_misses(con, { "method": [ "CCSD" ], "basis": [ "aug-cc-pvqz", "aug-*" ], "system": [ "argon", "wat*" ],
+                                       "index": [ "9999" ] })
+    assert len(msgs) == 4
+    assert msgs[0].startswith("No calculations with QM method CCSD: the QM methods in the database are HF, MP2, sapt2+")
+    assert msgs[1].startswith("No calculations with basis set aug-cc-pvqz: the basis sets in the database are aug-cc-pvdz, aug-cc-pvtz")
+    assert msgs[2].startswith("No calculations with system argon")
+    assert msgs[3] == "No calculations with index 9999"
+    # Each part is there, but not together
+    msgs = rdb.selection_misses(con, { "method": [ "MP2" ], "type": [ "dimer-scans" ] })
+    assert len(msgs) == 1 and "all parts" in msgs[0]
+    msgs = rdb.selection_misses(con, { "systems": [ "argon", "krypton" ] })
+    assert msgs == [ "No calculations of the 2 systems in the selection file" ]
+    assert "all parts" in rdb.selection_misses(con, { "systems": [ "water" ], "method": [ "sapt2+" ] })[0]
+    con.close()
+
+def test_command_line_hints(tree, db, tmp_path):
+    add_all(db, tree)
+    cwd = str(tmp_path)
+    # A flag with several values takes the name of the database too
+    run = run_script([ "energies", "-system", "water", "-type", "monomer-sp", "test.db" ], cwd)
+    assert run.returncode != 0 and "put the database before the flags" in run.stderr
+    run = run_script([ "structures", "-o", "water.sdf", "-system", "water", "test.db" ], cwd)
+    assert run.returncode != 0 and "put the database before the flags" in run.stderr
+    # Not when there is nothing but the command
+    run = run_script([ "energies" ], cwd)
+    assert run.returncode != 0 and "DATABASE" in run.stderr and not "before the flags" in run.stderr
+    # A word that is not a type of calculation
+    run = run_script([ "energies", "test.db", "-system", "water", "-type", "EPOT" ], cwd)
+    assert run.returncode == 0
+    assert "No calculations with type EPOT: the types of calculation in the database are dimer-scans, monomer-esp" in run.stderr
+    assert not "EPOT" in run.stdout
+    # An energy term that the calculations do not have
+    run = run_script([ "energies", "test.db", "-system", "water", "-method", "MP2", "-term", "EPOT" ], cwd)
+    assert run.returncode == 0
+    assert "None of the 2 selected calculations has an energy term EPOT: their terms are" in run.stderr
+    assert "energy" in run.stderr.split("their terms are")[1]
+    # No message when there is something
+    for args in [ [ "energies", "test.db", "-system", "water" ], [ "list", "test.db", "-type", "monomer-sp" ],
+                  [ "list", "test.db", "-withdrawn", "-type", "EPOT" ] ]:
+        run = run_script(args, cwd)
+        assert run.returncode == 0 and run.stderr == ""
+    run = run_script([ "list", "test.db", "-system", "wat" ], cwd)
+    assert run.returncode == 0 and "No calculations with system wat" in run.stderr
+    run = run_script([ "list", "test.db", "-count", "-method", "MP2", "-type", "dimer-scans" ], cwd)
+    assert run.returncode == 0 and "no calculation matches all parts" in run.stderr
+    run = run_script([ "extract", "test.db", "-type", "sp", "-o", "out" ], cwd)
+    assert run.returncode == 0 and "Wrote 0 files" in run.stdout and "No calculations with type sp" in run.stderr
+    run = run_script([ "remove", "test.db", "-type", "sp", "-yes" ], cwd)
+    assert run.returncode == 0 and "nothing is removed" in run.stdout and "No calculations with type sp" in run.stderr
+
+def test_structures_of_data_set(two, tmp_path):
+    # The MP2 calculations are in the second database, two of the
+    # SAPT2+ ones in the first and the newer version of 0202 in the second
+    first, second, old, new = two
+    out  = str(tmp_path / "set.xyz")
+    data = rdb.DataSet([ first, second ])
+    try:
+        summary = rdb.write_structures(data, { "method": [ "MP2", "sapt2+" ] }, out)
+    finally:
+        data.close()
+    assert summary["written"] == 5 and summary["systems"] == 2 and summary["skipped"] == []
+    with open(out, "r") as inf:
+        text = inf.read()
+    for label in [ "MP2-aug-cc-pvtz/monomer-opt/water/0000", "MP2-aug-cc-pvtz/monomer-sp/water/0401",
+                   "sapt2+-aug-cc-pvdz/dimer-scans/methanol#water/0201", "sapt2+-aug-cc-pvdz/dimer-scans/methanol#water/0202",
+                   "sapt2+-aug-cc-pvdz/dimer-scans/methanol#water/0203" ]:
+        assert text.count(label) == 1
+    run = run_script([ "structures", first, second, "-system", "methanol#water", "-o", "set.sdf",
+                       "-compounds", compounds_dir(tmp_path, { "water": water_sdf }) ], str(tmp_path))
+    assert run.returncode == 0, run.stderr
+    assert "Wrote the structures of 3 calculations of 1 systems" in run.stdout

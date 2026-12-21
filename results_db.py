@@ -78,6 +78,9 @@ CREATE TABLE IF NOT EXISTS withdrawn
                      PRIMARY KEY (method, basis, calctype, system, idx)) WITHOUT ROWID;
 '''
 calc_key         = [ "method", "basis", "calctype", "system", "idx" ]
+# The structure files the command structures writes, by their ending
+structure_formats = [ ".sdf", ".pdb", ".xyz" ]
+hartree_kjmol    = 2625.499639
 manifest_format  = "results_db manifest"
 manifest_version = 1
 
@@ -998,6 +1001,49 @@ def count_calcs(con, sel:dict)->list:
                        " GROUP BY method, basis, calctype, system" +
                        " ORDER BY method, basis, calctype, system", params).fetchall()
 
+def selection_misses(con, sel:dict)->list:
+    '''Why a selection matches no calculation, as a list of messages:
+    for each value of the selection that no calculation in the database
+    has, what the database has instead. A wrong word after a flag, like
+    an energy term after -type, otherwise gives an empty table and no
+    hint. Meant to be called when the selection matches nothing.'''
+    if con.execute("SELECT 1 FROM calc LIMIT 1").fetchone() is None:
+        return [ "There are no calculations in the database" ]
+    names = { "method": ( "method", "QM method", "QM methods" ),
+              "basis":  ( "basis", "basis set", "basis sets" ),
+              "type":   ( "calctype", "type", "types of calculation" ),
+              "system": ( "system", "system", None ),
+              "index":  ( "idx", "index", None ) }
+    msgs  = []
+    for key, ( column, single, plural ) in names.items():
+        missing = []
+        for value in sel.get(key) or []:
+            test = "GLOB" if any([ c in value for c in "*?[" ]) else "="
+            if con.execute("SELECT 1 FROM calc WHERE %s %s ? LIMIT 1" % ( column, test ), ( value, )).fetchone() is None:
+                missing.append(value)
+        if len(missing) == 0:
+            continue
+        msg = "No calculations with %s %s" % ( single, ", ".join(missing) )
+        if plural is not None:
+            there = [ row[0] for row in con.execute("SELECT DISTINCT %s FROM calc ORDER BY %s" % ( column, column )) ]
+            msg  += ": the %s in the database are %s" % ( plural, ", ".join(there) )
+        elif key == "system":
+            msg  += ": the command list -count shows the systems in the database"
+        msgs.append(msg)
+    if sel.get("systems") is not None:
+        con.execute("CREATE TEMP TABLE IF NOT EXISTS selsystem (system TEXT PRIMARY KEY)")
+        con.execute("DELETE FROM temp.selsystem")
+        con.executemany("INSERT OR IGNORE INTO temp.selsystem VALUES (?)", [ ( s, ) for s in sel["systems"] ])
+        if con.execute("SELECT 1 FROM calc WHERE system IN (SELECT system FROM temp.selsystem) LIMIT 1").fetchone() is None:
+            msgs.append("No calculations of the %d systems in the selection file" % len(sel["systems"]))
+    if len(msgs) == 0:
+        msgs.append("Each part of the selection matches calculations, but no calculation matches all parts")
+    return msgs
+
+def no_match(con, sel:dict)->str:
+    '''The message for a selection that matches no calculation.'''
+    return "No calculations match the selection. " + ". ".join(selection_misses(con, sel))
+
 # ----------------------------------------------------------------------
 # Queries and removal
 # ----------------------------------------------------------------------
@@ -1621,6 +1667,303 @@ def extract_calcs(data, sel:dict, outdir:str, esp:bool=False)->dict:
             summary["files"] += 1
     return summary
 
+# ----------------------------------------------------------------------
+# Structure files
+# ----------------------------------------------------------------------
+
+def calc_structures(data, sel:dict, skipped:list)->list:
+    '''The structures of the selected calculations of a data set or open
+    database, from the stored results: the final structure of an
+    optimization, the structure of other calculations. Each is a
+    dictionary with method, basis, type, system, index, the energy
+    (None if the results have no total energy, as for SAPT), its unit
+    and mols: for each compound its name, elements and coordinates
+    (Angstrom). Calculations without a structure are appended to
+    skipped as ( calculation, reason ).'''
+    data  = as_dataset(data)
+    found = []
+    for row in select_calcs(data.con, sel):
+        calc_id, method, basis, calctype, system, index = row[:6]
+        label = "%s-%s/%s/%s/%s" % ( method, basis, calctype, system, index )
+        name, content = data.read_file(calc_id, "results")
+        if content is None:
+            skipped.append(( label, "no stored results" ))
+            continue
+        mols   = []
+        energy = None
+        unit   = None
+        try:
+            results = json.loads(content.decode("utf-8"))
+            for mol in results["mols"]:
+                elem   = [ str(atom["elem"]).capitalize() for atom in mol["atoms"] ]
+                coords = [ [ float(atom["coords"][m]) for m in range(3) ] for atom in mol["atoms"] ]
+                if len(elem) > 0:
+                    mols.append({ "compound": str(mol.get("compound", "")), "elem": elem, "coords": coords })
+            if "energy" in results.get(p4r.energies, {}):
+                energy = float(results[p4r.energies]["energy"])
+                unit   = str(results[p4r.energies].get("unit", "Hartree"))
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            mols = []
+        if len(mols) == 0:
+            skipped.append(( label, "no structure in the stored results" ))
+            continue
+        found.append({ "method": method, "basis": basis, "type": calctype, "system": system, "index": index,
+                       "label": label, "energy": energy, "unit": unit, "mols": mols })
+    return found
+
+def read_sdf_bonds(path:str):
+    '''The elements, the bonds as ( atom, atom, order ) and the formal
+    charges by atom, counted from 0, of the first structure in a V2000
+    sdf file, or None if the file cannot be read as such.'''
+    try:
+        with open(path, "r", errors="replace") as inf:
+            lines = inf.read().splitlines()
+        if not "V2000" in lines[3]:
+            return None
+        natom   = int(lines[3][0:3])
+        nbond   = int(lines[3][3:6])
+        elem    = []
+        charges = {}
+        # The charge in the atom block: 1 to 3 for +3 to +1, 5 to 7 for -1 to -3
+        code    = { 1: 3, 2: 2, 3: 1, 5: -1, 6: -2, 7: -3 }
+        for i in range(natom):
+            line = lines[4+i]
+            elem.append(line[31:34].strip().capitalize())
+            field = line[36:39].strip()
+            if field and int(field) in code:
+                charges[i] = code[int(field)]
+        bonds = []
+        for line in lines[4+natom:4+natom+nbond]:
+            i, j, order = int(line[0:3]) - 1, int(line[3:6]) - 1, int(line[6:9])
+            if not ( 0 <= i < natom and 0 <= j < natom ) or i == j:
+                return None
+            bonds.append(( min(i, j), max(i, j), order ))
+        first = True
+        for line in lines[4+natom+nbond:]:
+            if line.startswith("M  END") or line.startswith("$$$$"):
+                break
+            if line.startswith("M  CHG"):
+                # These lines replace the charges of the atom block
+                if first:
+                    charges = {}
+                    first   = False
+                for k in range(int(line[6:9])):
+                    charges[int(line[10+8*k:13+8*k]) - 1] = int(line[14+8*k:17+8*k])
+    except (OSError, IndexError, ValueError):
+        return None
+    if natom == 0 or len(elem) != natom or len(bonds) != nbond:
+        return None
+    return elem, bonds, charges
+
+def structure_bonds(structure:dict, compounds:str, source:dict):
+    '''The bonds, as ( atom, atom, order ), and the formal charges by
+    atom of a structure, with the atoms of all its compounds counted
+    on from 0. For each compound they come from the file compound.sdf
+    in the directory compounds, if there is one with the same elements
+    in the same order. Otherwise atoms are bonded, by a single bond,
+    if they are closer than 1.3 times the sum of their covalent radii.
+    The name of each compound is added to source["file"] or to
+    source["distance"].'''
+    from update_compounds import bond_changes
+    bonds   = []
+    charges = {}
+    offset  = 0
+    for mol in structure["mols"]:
+        table = None
+        if compounds and mol["compound"]:
+            table = read_sdf_bonds(os.path.join(compounds, mol["compound"] + ".sdf"))
+            if table is not None and table[0] != mol["elem"]:
+                table = None
+        if table is not None:
+            bonds += [ ( offset + i, offset + j, order ) for i, j, order in table[1] ]
+            charges.update({ offset + i: q for i, q in table[2].items() })
+            source["file"].add(mol["compound"])
+        else:
+            broken, formed = bond_changes(mol["elem"], mol["coords"], set())
+            bonds += [ ( offset + i, offset + j, 1 ) for i, j in sorted(formed) ]
+            source["distance"].add(mol["compound"])
+        offset += len(mol["elem"])
+    return sorted(bonds), charges
+
+def structure_atoms(structure:dict)->tuple:
+    '''Elements, coordinates and number of the compound, counted from 0,
+    of all atoms of a structure.'''
+    elem, coords, molno = [], [], []
+    for k, mol in enumerate(structure["mols"]):
+        elem   += mol["elem"]
+        coords += mol["coords"]
+        molno  += [ k ]*len(mol["elem"])
+    return elem, coords, molno
+
+def energy_text(structure:dict)->str:
+    '''The energy of a structure and how far it is above the lowest
+    one, or nothing if the calculation has no total energy.'''
+    if structure["energy"] is None:
+        return ""
+    text = "energy %.10f %s" % ( structure["energy"], structure["unit"] )
+    if structure.get("relative") is not None:
+        text += ", %.2f kJ/mol above the lowest" % structure["relative"]
+    return text
+
+def sdf_text(structures:list)->str:
+    '''The structures as records of a V2000 sdf file.'''
+    out = []
+    for st in structures:
+        elem, coords, molno = structure_atoms(st)
+        bonds, charges      = st["bonds"]
+        if len(elem) > 999 or len(bonds) > 999:
+            raise DBError("%s has too many atoms or bonds for an sdf file, please use another format" % st["label"])
+        out.append(st["system"])
+        # Initials, program, date and the code for three dimensions, in fixed columns
+        out.append("  %-8s%10s3D" % ( "SaptACT", "" ))
+        out.append(" ".join([ "%s/%s %s %s" % ( st["method"], st["basis"], st["type"], st["index"] ),
+                              energy_text(st) ]).rstrip())
+        out.append("%3d%3d  0  0  0  0  0  0  0  0999 V2000" % ( len(elem), len(bonds) ))
+        for i in range(len(elem)):
+            out.append("%10.4f%10.4f%10.4f %-3s 0  0  0  0  0  0  0  0  0  0  0  0" %
+                       ( coords[i][0], coords[i][1], coords[i][2], elem[i] ))
+        for i, j, order in bonds:
+            out.append("%3d%3d%3d  0  0  0  0" % ( i+1, j+1, order ))
+        charged = sorted(charges.items())
+        for k in range(0, len(charged), 8):
+            part = charged[k:k+8]
+            out.append("M  CHG%3d" % len(part) + "".join([ " %3d %3d" % ( i+1, q ) for i, q in part ]))
+        out.append("M  END")
+        items = [ ( "system", st["system"] ), ( "method", st["method"] ), ( "basis", st["basis"] ),
+                  ( "type", st["type"] ), ( "index", st["index"] ) ]
+        if st["energy"] is not None:
+            items += [ ( "energy", "%.10f" % st["energy"] ), ( "energy_unit", st["unit"] ) ]
+        if st.get("relative") is not None:
+            items += [ ( "relative_energy", "%.4f" % st["relative"] ), ( "relative_energy_unit", "kJ/mol" ) ]
+        for name, value in items:
+            out += [ ">  <%s>" % name, value, "" ]
+        out.append("$$$$")
+    return "\n".join(out) + "\n"
+
+def pdb_text(structures:list)->str:
+    '''The structures as the models of a pdb file. The bonds are given
+    once for all models, therefore the structures have to be those of
+    one system with the atoms in the same order.'''
+    first = structures[0]
+    atoms = structure_atoms(first)[0]
+    for st in structures:
+        if st["system"] != first["system"]:
+            raise DBError("A pdb file takes the structures of one system, the selection has %s and %s. Please select one system or write an sdf file" %
+                          ( first["system"], st["system"] ))
+        if structure_atoms(st)[0] != atoms:
+            raise DBError("The atoms of %s and %s differ or are in another order, which the models of a pdb file do not allow. Please write an sdf file" %
+                          ( first["label"], st["label"] ))
+    if len(atoms) > 99999:
+        raise DBError("Too many atoms for a pdb file, please use another format")
+    out = [ "TITLE     %s" % first["system"] ]
+    for number, st in enumerate(structures):
+        elem, coords, molno = structure_atoms(st)
+        out.append("MODEL     %4d" % (( number + 1 ) % 10000))
+        out.append(("REMARK   1 %s/%s %s %s %s" % ( st["method"], st["basis"], st["type"], st["index"],
+                                                   energy_text(st) )).rstrip())
+        count = {}
+        for i in range(len(elem)):
+            count[elem[i]] = count.get(elem[i], 0) + 1
+            name = ( elem[i].upper() + str(count[elem[i]]) )[:4]
+            if len(elem[i]) == 1 and len(name) < 4:
+                # The symbol of an element is right-justified in the first two columns
+                name = " " + name
+            out.append("HETATM%5d %-4s UNL %s%4d    %8.3f%8.3f%8.3f  1.00  0.00          %2s" %
+                       ( i+1, name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[molno[i] % 26], ( molno[i] + 1 ) % 10000,
+                         coords[i][0], coords[i][1], coords[i][2], elem[i].upper() ))
+        out.append("ENDMDL")
+    partners = {}
+    for i, j, order in first["bonds"][0]:
+        partners.setdefault(i, []).append(j)
+        partners.setdefault(j, []).append(i)
+    for i in sorted(partners):
+        mine = sorted(partners[i])
+        for k in range(0, len(mine), 4):
+            out.append("CONECT%5d" % ( i+1 ) + "".join([ "%5d" % ( j+1 ) for j in mine[k:k+4] ]))
+    out.append("END")
+    return "\n".join(out) + "\n"
+
+def xyz_text(structures:list)->str:
+    '''The structures as the frames of an xyz file, with the energy, if
+    there is one, as the first word of the comment line.'''
+    out = []
+    for st in structures:
+        elem, coords, molno = structure_atoms(st)
+        out.append("%d" % len(elem))
+        out.append(( "%.10f " % st["energy"] if st["energy"] is not None else "" ) + st["label"])
+        for i in range(len(elem)):
+            out.append("%-2s %15.9f %15.9f %15.9f" % ( elem[i], coords[i][0], coords[i][1], coords[i][2] ))
+    return "\n".join(out) + "\n"
+
+def write_structures(data, sel:dict, output:str, compounds:str=None)->dict:
+    '''Write the structures of the selected calculations of a data set
+    or open database to the file output, in the order of the command
+    list: an sdf file, a pdb file with a model per structure or an xyz
+    file, by the ending of the name. An existing file is replaced. See
+    calc_structures for the structures. Each structure comes with the
+    energy of its calculation and, in kJ/mol, how far that is above the
+    lowest energy of the structures of the same system and level of
+    theory in the file. For the bonds, in sdf and pdb files, see
+    structure_bonds; they are determined once for a system, from the
+    structure with the lowest energy, such that all its structures have
+    the same bonds.
+
+    Returns the number of structures ("written") and of systems
+    ("systems"), the compounds whose bonds are from a file ("file") and
+    from distances ("distance"), and the calculations without a
+    structure ("skipped").'''
+    ending = os.path.splitext(output)[1].lower()
+    if not ending in structure_formats:
+        raise DBError("Cannot tell the format of %s, the name of a structure file ends in %s" %
+                      ( output, ", ".join(structure_formats[:-1]) + " or " + structure_formats[-1] ))
+    data    = as_dataset(data)
+    summary = { "written": 0, "systems": 0, "file": set(), "distance": set(), "skipped": [] }
+    structures = calc_structures(data, sel, summary["skipped"])
+    if len(structures) == 0:
+        if len(summary["skipped"]) == 0:
+            raise DBError(no_match(data.con, sel))
+        raise DBError("None of the %d selected calculations has a structure in its stored results" % len(summary["skipped"]))
+    # The lowest energy per system and level of theory, and the
+    # structure that has it: the one of which the bonds are used
+    lowest = {}
+    for st in structures:
+        key = ( st["method"], st["basis"], st["system"] )
+        if st["energy"] is not None and ( not key in lowest or st["energy"] < lowest[key] ):
+            lowest[key] = st["energy"]
+    reference = {}
+    for st in structures:
+        key = ( st["method"], st["basis"], st["system"] )
+        st["relative"] = None
+        if key in lowest and st["energy"] is not None and st["unit"].lower() == "hartree":
+            st["relative"] = ( st["energy"] - lowest[key] )*hartree_kjmol
+        # Structures of a system with other atoms, or another order, get their own bonds
+        atoms = ( st["system"], tuple(structure_atoms(st)[0]) )
+        if ( not atoms in reference or
+             ( st["energy"] is not None and
+               ( reference[atoms]["energy"] is None or st["energy"] < reference[atoms]["energy"] ) ) ):
+            reference[atoms] = st
+    if ending != ".xyz":
+        if compounds is None:
+            try:
+                compounds = default_compounds()
+            except DBError:
+                # Without ACT-utilities the bonds follow from the distances
+                compounds = None
+        elif not os.path.isdir(compounds):
+            raise DBError("No directory %s with the reference structures of the compounds" % compounds)
+        source = { "file": summary["file"], "distance": summary["distance"] }
+        bonds  = { atoms: structure_bonds(st, compounds, source) for atoms, st in reference.items() }
+        # A compound of which one structure matched its file and another did not
+        summary["file"] -= summary["distance"]
+        for st in structures:
+            st["bonds"] = bonds[( st["system"], tuple(structure_atoms(st)[0]) )]
+    text = { ".sdf": sdf_text, ".pdb": pdb_text, ".xyz": xyz_text }[ending](structures)
+    with open(output, "w") as outf:
+        outf.write(text)
+    summary["written"] = len(structures)
+    summary["systems"] = len(set([ st["system"] for st in structures ]))
+    return summary
+
 def verify_db(con)->list:
     '''Check the database and all the files in it. Returns a list of
     problems, that is empty if all is well.'''
@@ -1794,6 +2137,9 @@ def cmd_list(args):
             where = { calc_id: db for calc_id, db in data.con.execute("SELECT id, db FROM calc") }
             print_table([ row[1:8] + ( where[row[0]], ) for row in select_calcs(data.con, sel) ],
                         [ "method", "basis", "type", "system", "index", "jobtype", "natom", "database" ])
+        if not args.withdrawn and len(select_calcs(data.con, sel)) == 0:
+            # After the empty table, and not in what a pipe reads
+            print(no_match(data.con, sel), file=sys.stderr)
     finally:
         data.close()
 
@@ -1826,8 +2172,17 @@ def write_csv(filename:str, header:list, rows:list):
 
 def cmd_energies(args):
     data = DataSet(args.database, energies=True)
+    hint = None
     try:
-        terms, rows = energy_table(data.con, get_selection(args), args.term)
+        sel = get_selection(args)
+        terms, rows = energy_table(data.con, sel, args.term)
+        if len(rows) == 0:
+            ncalc = len(select_calcs(data.con, sel))
+            if ncalc == 0:
+                hint = no_match(data.con, sel)
+            elif args.term:
+                hint = ( "None of the %d selected calculations has an energy term %s: their terms are %s" %
+                         ( ncalc, ", ".join(args.term), ", ".join(energy_table(data.con, sel)[0]) ) )
     finally:
         data.close()
     header = [ "method", "basis", "type", "system", "index" ] + terms
@@ -1837,6 +2192,8 @@ def cmd_energies(args):
         print("Wrote the energies of %d calculations to %s" % ( len(rows), args.csv ))
     else:
         print_table([ [ format_value(value) for value in row ] for row in rows ], header)
+    if hint is not None:
+        print(hint, file=sys.stderr)
 
 def cmd_sql(args):
     data = DataSet(args.database, energies=True, files=True)
@@ -1881,6 +2238,7 @@ def cmd_remove(args):
                 print("Nothing is removed")
             else:
                 print("No calculations match the selection, nothing is removed")
+                print(". ".join(selection_misses(con, sel)), file=sys.stderr)
             return
         print_counts([ row[1:5] for row in calcs ])
         if args.dry_run:
@@ -2007,10 +2365,16 @@ def cmd_info(args):
 
 def cmd_extract(args):
     data = DataSet(args.database)
+    hint = None
     try:
-        summary = extract_calcs(data, get_selection(args), args.output, args.esp)
+        sel     = get_selection(args)
+        summary = extract_calcs(data, sel, args.output, args.esp)
+        if summary["calcs"] == 0:
+            hint = no_match(data.con, sel)
     finally:
         data.close()
+    if hint is not None:
+        print(hint, file=sys.stderr)
     print("Wrote %d files of %d calculations below %s" %
           ( summary["files"], summary["calcs"], os.path.abspath(args.output) ))
     if len(summary["existing"]) > 0:
@@ -2018,6 +2382,29 @@ def cmd_extract(args):
         for path in summary["existing"][:10]:
             print("  %s" % path)
         if len(summary["existing"]) > 10:
+            print("  ...")
+
+def cmd_structures(args):
+    data = DataSet(args.database)
+    try:
+        summary = write_structures(data, get_selection(args), args.output, args.compounds)
+    finally:
+        data.close()
+    print("Wrote the structures of %d calculations of %d systems to %s" %
+          ( summary["written"], summary["systems"], args.output ))
+    def names(compounds:set)->str:
+        some = sorted(compounds)
+        return ", ".join(some[:10]) + ( ", ..." if len(some) > 10 else "" )
+    if len(summary["file"]) > 0:
+        print("The bonds of %d compounds are those of the reference structures" % len(summary["file"]))
+    if len(summary["distance"]) > 0:
+        print("The bonds of %d compounds follow from the distances between the atoms, as single bonds, since there is no reference structure with the same atoms: %s" %
+              ( len(summary["distance"]), names(summary["distance"]) ))
+    if len(summary["skipped"]) > 0:
+        print("%d calculations have no structure in their stored results and were left out:" % len(summary["skipped"]))
+        for label, reason in summary["skipped"][:10]:
+            print("  %s: %s" % ( label, reason ))
+        if len(summary["skipped"]) > 10:
             print("  ...")
 
 def cmd_verify(args):
@@ -2136,11 +2523,22 @@ def add_selection_args(parser):
     parser.add_argument("-index", "--index", nargs="+", help="Select these index(es) of calculations, e.g. 0261", type=str, default=None)
     parser.add_argument("-sel", "--sel", help="Select the systems in this selection file, in the format used by run_calcs.py", type=str, default=None)
 
+class Parser(argparse.ArgumentParser):
+    '''A parser that explains the error of a missing database: a flag
+    that takes several values, like -type, takes all the words up to the
+    next flag, and so the name of a database that comes right after it.'''
+    def error(self, message):
+        if ( message.find("required") >= 0 and message.find("DATABASE") >= 0 and
+             any([ arg.startswith("-") for arg in sys.argv[2:] ]) ):
+            message += ( ". Please put the database before the flags: a flag that takes several values, like -type or -system, " +
+                         "takes all the words up to the next flag, the name of the database too" )
+        super().error(message)
+
 def parse_args():
     desc = '''Manage databases with the results of Psi4 calculations. A database is a
     single file that holds, for each calculation, the Psi4 log file, the input script,
     the content of results.json and the files of ESP calculations, in compressed form.'''
-    parser = argparse.ArgumentParser(description=desc)
+    parser = Parser(description=desc)
     sub    = parser.add_subparsers(dest="command", metavar="COMMAND")
     sub.required = True
 
@@ -2245,6 +2643,14 @@ def parse_args():
     p.add_argument("-o", "--output", help="Directory to write to", type=str, required=True)
     p.add_argument("-esp", "--esp", help="Write the files %s of ESP calculations as well" % " and ".join(esp_files.values()), action="store_true")
     p.set_defaults(func=cmd_extract)
+
+    p = sub.add_parser("structures", help="Write the structures of calculations to an sdf, pdb or xyz file",
+                       description="Write the three-dimensional structures of the selected calculations to one file, for instance those of the optimization and the single point calculations of a compound to look at its conformations: the final structure of an optimization and the structure of other calculations. The ending of the name of the file gives the format: an sdf file with a record per structure, a pdb file with a model per structure, which takes one system only, or an xyz file with a frame per structure. The structures are in the order of the command list. The energy of each calculation is given with its structure and, in kJ/mol, how far it is above the lowest energy of the system in the file. An existing file is replaced.")
+    p.add_argument("database", metavar="DATABASE", nargs="+", help="The database, or several databases or a manifest of them to read as one data set")
+    add_selection_args(p)
+    p.add_argument("-o", "--output", help="Name of the structure file, ending in %s" % ( ", ".join(structure_formats[:-1]) + " or " + structure_formats[-1] ), type=str, required=True)
+    p.add_argument("-compounds", "--compounds", help="Directory with reference structures, name.sdf for each compound, from which the bonds, their orders and the formal charges are taken for sdf and pdb files. For a compound without a file there, or with other atoms than the file has, atoms are bonded by a single bond if they are close. The bonds are the same in all structures of a system. Default the directory COMPOUNDS of ACT-utilities", type=str, default=None)
+    p.set_defaults(func=cmd_structures)
 
     p = sub.add_parser("verify", help="Check that a database and all files in it are intact",
                        description="Check each database and all the files in it. For the databases of a manifest the number of calculations and the checksum are compared to the manifest as well.")

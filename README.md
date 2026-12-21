@@ -294,7 +294,9 @@ To see what is in a database:
 ./results_db.py list mydata.db -system 'water#*' -count
 ```
 Calculations can be selected with the flags -method, -basis, -type (for instance dimer-scans or dimer-sobol), -system, -index
-and with a selection file (-sel) like the one for *run_calcs.py*.
+and with a selection file (-sel) like the one for *run_calcs.py*. Put the database before these flags: each of
+them takes all the words up to the next flag. If a selection matches nothing, the script tells which part of
+it is not in the database.
 
 The energies are available without unpacking any file, as a table on the screen or in a csv file, with
 one line per calculation and one column per energy term. They are the numbers in *results.json*, in Hartree:
@@ -359,6 +361,22 @@ To get the files of calculations back in the directory layout of *run_calcs.py*:
 ```
 Existing files are not overwritten. Add -esp to get the files *grid.dat* and *grid_esp.dat* of ESP calculations too.
 
+To look at the structures of calculations, for instance the optimized structure and the conformations of a
+compound, write them to one structure file:
+```
+./results_db.py structures mydata.db -system water -type monomer-opt monomer-sp -o water.sdf
+./results_db.py structures mydata.db -system water#ammonia -o dimer.pdb
+```
+The ending of the name gives the format: an sdf file with a record per structure, a pdb file with a model
+per structure (one system only) or an xyz file with a frame per structure. The structures are those in
+*results.json*, the final one of an optimization, in the order of the command list. Each comes with the energy
+of its calculation and with how far that is, in kJ/mol, above the lowest energy of that system in the file;
+in an sdf file these are the data items *energy* and *relative_energy*. SAPT calculations have no total
+energy. The bonds, their orders and the formal charges are those of the reference structure of each
+compound in the directory COMPOUNDS of ACT-utilities, or in the directory given with -compounds, and they are
+the same in all structures of a system, whatever the distances. For a compound without a reference
+structure with the same atoms in the same order, atoms that are close are bonded by a single bond.
+
 To check that a database and all the files in it are intact:
 ```
 ./results_db.py verify mydata.db
@@ -367,7 +385,7 @@ To check that a database and all the files in it are intact:
 ### A data set in several databases
 A data set can be split over several databases, for instance one with the calculations that were
 distributed before and one with those that were added since. The commands that read (list, energies, sql,
-molprop, info, extract and verify) take any number of databases and treat them as one data set:
+molprop, info, extract, structures and verify) take any number of databases and treat them as one data set:
 ```
 ./results_db.py list base.db update1.db -system 'water#*'
 ./results_db.py energies base.db update1.db -type dimer-scans -csv energies.csv
