@@ -1238,7 +1238,7 @@ def test_command_line_remove(tree, db, tmp_path):
     assert run.returncode == 0 and "Nothing is removed" in run.stdout
     run = subprocess.run([ sys.executable, os.path.join(top, "results_db.py"), "remove", "test.db", "-system", "water" ],
                          cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
-    assert run.returncode == 0 and "Nothing is removed" in run.stdout
+    assert run.returncode == 0 and "Nothing is removed" in run.stdout and "-yes" in run.stdout
     con = rdb.open_db(db)
     assert len(rdb.select_calcs(con, {})) == ncalc
     con.close()
@@ -2247,23 +2247,25 @@ def test_command_line_remove_failed(tree, db, tmp_path):
     assert len(rdb.select_calcs(con, {})) == ncalc
     con.close()
     assert snapshot(tree) == before
-    # Without confirmation nothing is removed
-    run = subprocess.run([ sys.executable, os.path.join(top, "results_db.py"), "remove", "test.db", "-failed" ],
-                         cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, input="no\n")
-    assert run.returncode == 0 and "Nothing is removed" in run.stdout
-    # -dir is for -failed only
+    # -dir and -dry_run are for -failed only
     run = run_script([ "remove", "test.db", "-system", "water", "-dir", tree, "-yes" ], cwd)
+    assert run.returncode != 0 and "-failed" in run.stderr
+    run = run_script([ "remove", "test.db", "-system", "water", "-dry_run", "-yes" ], cwd)
     assert run.returncode != 0 and "-failed" in run.stderr
     con = rdb.open_db(db)
     assert len(rdb.select_calcs(con, {})) == ncalc
     con.close()
-    # Within a selection
-    run = run_script([ "remove", "test.db", "-failed", "-method", "MP2", "-yes", "-log", "mp2.log" ], cwd)
+    # Within a selection. There is no question with -failed, the look
+    # before is what -dry_run gives, such that this works without a
+    # terminal as in a batch job
+    run = subprocess.run([ sys.executable, os.path.join(top, "results_db.py"), "remove", "test.db", "-failed",
+                           "-method", "MP2", "-log", "mp2.log" ],
+                         cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     assert run.returncode == 0, run.stderr
-    assert "Removed 1 calculations" in run.stdout
+    assert "Removed 1 calculations" in run.stdout and not "yes/no" in run.stdout
     assert snapshot(tree) == before
     # The rest, with the results.json files in the directories
-    run = run_script([ "remove", "test.db", "-failed", "-yes", "-dir", tree, "-compact" ], cwd)
+    run = run_script([ "remove", "test.db", "-failed", "-dir", tree, "-compact" ], cwd)
     assert run.returncode == 0, run.stderr
     assert "Removed 1 calculations" in run.stdout and "Renamed 1 results.json files" in run.stdout
     assert os.path.getsize(db) < size
@@ -2279,5 +2281,5 @@ def test_command_line_remove_failed(tree, db, tmp_path):
     assert after.pop(moved + rdb.failed_ending) == before.pop(moved)
     assert after == before
     # Nothing is left to remove
-    run = run_script([ "remove", "test.db", "-failed", "-yes" ], cwd)
+    run = run_script([ "remove", "test.db", "-failed" ], cwd)
     assert run.returncode == 0 and "0 calculations did not finish" in run.stdout and "Nothing is removed" in run.stdout

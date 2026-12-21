@@ -336,8 +336,8 @@ To remove calculations from a database:
 ```
 ./results_db.py remove mydata.db -system water#ammonia -index 0261
 ```
-The script shows how many calculations match and asks for confirmation before it removes them.
-Files on disk are not touched.
+The script shows how many calculations match and asks for confirmation before it removes them;
+with -yes it does not ask, which a batch job needs. Files on disk are not touched.
 
 Databases made before 21 December 2026 may hold calculations that did not finish, see above. To find and
 remove them:
@@ -346,8 +346,8 @@ remove them:
 ./results_db.py remove mydata.db -failed -dir . -ncore 8
 ```
 The stored log files are read again for this. The first command only counts the calculations that did not
-finish, the second one removes them after confirmation; both list them with the reason in the file
-*failed.log*. A selection, like -type monomer-esp, limits the check to those calculations. With -dir the
+finish, the second one removes them, without asking for confirmation such that it can run in a batch job;
+both list them with the reason in the file *failed.log*. A selection, like -type monomer-esp, limits the check to those calculations. With -dir the
 *results.json* files of the removed calculations in the directories below that directory are renamed to
 *results.json.failed*: as long as *results.json* is there, *run_calcs.py* takes the calculation for
 finished and does not run it again. A calculation without a stored log file cannot be checked and is kept.
