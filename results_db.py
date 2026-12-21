@@ -36,6 +36,9 @@ esp_files        = { "grid": "grid.dat", "esp": "grid_esp.dat" }
 # finished, by the ending after the name of the calculation
 out_files        = { "out": ".out", "xyz": "-output.xyz" }
 results_json     = "results.json"
+# Added to the name of a results.json file of a calculation that did not
+# finish, such that nothing takes it for results
+failed_ending    = ".failed"
 # A dictionary for compression is trained for these kinds of files, on at
 # most this number of files and bytes, and not at all for fewer files.
 dict_kinds       = [ "input", "log", "results" ]
@@ -360,6 +363,14 @@ def read_calc(job:dict)->dict:
     if results is None:
         job["reason"] = "log file not correct or not complete"
         job["notes"]  = msgs
+        if p4r.did_not_finish(msgs):
+            job["reason"] = "the calculation did not finish"
+            # A results.json file that an earlier version wrote for
+            # this log file would pass for the results
+            resjson = os.path.join(inddir, results_json)
+            if job["write_json"] and os.path.isfile(resjson) and not os.path.islink(resjson):
+                os.rename(resjson, resjson + failed_ending)
+                job["moved_json"] = True
         return job
     text = p4r.json_text(results)
     job["results"] = results
@@ -566,6 +577,12 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
     counts those systems). A run that is interrupted keeps the systems
     that were committed.
 
+    A calculation that did not finish, see psi4reader.py, is skipped
+    like the others without correct results. With write_json a
+    results.json file in its directory, of an earlier version that took
+    the last step of the job for the result, is renamed to
+    results.json.failed ("moved_json" counts those).
+
     Returns a dictionary with the number of calculations that were
     added ("added"), replaced ("updated") and present already
     ("present"), the number of files written with write_json ("json")
@@ -585,7 +602,8 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
             monoq = p4r.get_monoq(source)
         except ImportError as err:
             raise DBError("Adding calculations needs the Python modules of ACT-utilities (%s)" % str(err))
-    summary = { "added": 0, "updated": 0, "present": 0, "completed": 0, "json": 0, "removed": 0, "kept": 0,
+    summary = { "added": 0, "updated": 0, "present": 0, "completed": 0, "json": 0, "moved_json": 0,
+                "removed": 0, "kept": 0,
                 "conflicts": [], "skipped": [], "notes": [], "remove_problems": [], "compounds": source }
     present = {}
     for calctype, system, index in con.execute("SELECT calctype, system, idx FROM calc WHERE method = ? AND basis = ?",
@@ -701,6 +719,8 @@ def add_calcs(con, topdir:str, method:str, basis:str, monoq:dict=None,
                 if replace:
                     reason += ", the calculation in the database is kept"
                 summary["skipped"].append(( reason, job["dir"], job["notes"] ))
+                if job.get("moved_json", False):
+                    summary["moved_json"] += 1
             else:
                 if replace:
                     writer.remove(method, basis, job)
@@ -751,6 +771,39 @@ def reread_log(job:dict)->dict:
     job["msgs"]    = msgs
     return job
 
+def stored_logs(con, dicts:Dictionaries, calcs:list, monoq:dict, skipped:list, size:int):
+    '''The stored log files of calcs, rows of select_calcs, as batches
+    of at most size jobs for reread_log. The job of a calculation holds
+    its row under "row". Calculations without a stored log file, or of
+    compounds that are not in monoq, are appended to skipped as
+    ( calculation, reason ).
+
+    The log files are read from the database here, in the thread that
+    asks for the batches: a connection cannot be used by the thread
+    that feeds a pool.'''
+    batch = []
+    for row in calcs:
+        calc_id, method, basis, calctype, system, index = row[:6]
+        label     = "%s-%s/%s/%s/%s" % ( method, basis, calctype, system, index )
+        compounds = system.split("#")
+        missing   = [ cc for cc in compounds if not cc in monoq ]
+        if len(missing) > 0:
+            skipped.append(( label, "compound not in %s: %s" % ( p4r.monoq_data, ", ".join(missing) ) ))
+            continue
+        name, log = read_file(con, dicts, calc_id, "log")
+        if log is None:
+            skipped.append(( label, "no log file" ))
+            continue
+        batch.append({ "id": calc_id, "row": row, "label": label, "name": name, "log": log,
+                       "lot": method + "-" + basis, "calc": calctype.split("-")[-1],
+                       "system": system, "index": index, "compounds": compounds,
+                       "monoq": { cc: monoq[cc] for cc in compounds } })
+        if len(batch) == size:
+            yield batch
+            batch = []
+    if len(batch) > 0:
+        yield batch
+
 def reread_calcs(con, sel:dict, monoq:dict=None, ncore:int=1, level:int=default_level,
                  dry_run:bool=False)->dict:
     '''Interpret the stored log files of the selected calculations again,
@@ -775,32 +828,6 @@ def reread_calcs(con, sel:dict, monoq:dict=None, ncore:int=1, level:int=default_
     dicts   = Dictionaries(con, zs)
     calcs   = select_calcs(con, sel)
 
-    def batches(size:int):
-        # The log files are read from the database here, in the main
-        # thread: a connection cannot be used by the thread that feeds
-        # a pool
-        batch = []
-        for calc_id, method, basis, calctype, system, index, jobtype, natom, added in calcs:
-            label     = "%s-%s/%s/%s/%s" % ( method, basis, calctype, system, index )
-            compounds = system.split("#")
-            missing   = [ cc for cc in compounds if not cc in monoq ]
-            if len(missing) > 0:
-                summary["skipped"].append(( label, "compound not in %s: %s" % ( p4r.monoq_data, ", ".join(missing) ) ))
-                continue
-            name, log = read_file(con, dicts, calc_id, "log")
-            if log is None:
-                summary["skipped"].append(( label, "no log file" ))
-                continue
-            batch.append({ "id": calc_id, "label": label, "name": name, "log": log,
-                           "lot": method + "-" + basis, "calc": calctype.split("-")[-1],
-                           "system": system, "index": index, "compounds": compounds,
-                           "monoq": { cc: monoq[cc] for cc in compounds } })
-            if len(batch) == size:
-                yield batch
-                batch = []
-        if len(batch) > 0:
-            yield batch
-
     nworker = min(ncore, cpu_count(), max(1, len(calcs)))
     pool    = None
     if not dry_run:
@@ -809,7 +836,7 @@ def reread_calcs(con, sel:dict, monoq:dict=None, ncore:int=1, level:int=default_
         writer = Writer(con, zs, level)
         if nworker > 1:
             pool = Pool(nworker)
-        for batch in batches(16*nworker):
+        for batch in stored_logs(con, dicts, calcs, monoq, summary["skipped"], 16*nworker):
             if pool:
                 done = pool.map(reread_log, batch, chunksize=4)
             else:
@@ -846,6 +873,67 @@ def reread_calcs(con, sel:dict, monoq:dict=None, ncore:int=1, level:int=default_
             pool.terminate()
             pool.join()
     return summary
+
+def failed_calcs(con, sel:dict, monoq:dict=None, ncore:int=1)->dict:
+    '''The selected calculations that did not finish according to their
+    stored log file, read with the reader of this version, see
+    psi4reader.py. Databases made with an earlier version may hold
+    such calculations: the last step of a job that stopped halfway was
+    taken for its result. Nothing is changed.
+
+    Returns a dictionary with the number of log files that were read
+    ("read"), a list of ( row of select_calcs, reason ) for the
+    calculations that did not finish ("failed"), and a list of
+    ( calculation, reason ) for those that could not be checked or
+    whose log file is not correct for another reason ("skipped").'''
+    if monoq is None:
+        try:
+            monoq = p4r.get_monoq()
+        except ImportError as err:
+            raise DBError("Reading log files needs the Python modules of ACT-utilities (%s)" % str(err))
+    summary = { "read": 0, "failed": [], "skipped": [] }
+    dicts   = Dictionaries(con, Zstd())
+    calcs   = select_calcs(con, sel)
+    nworker = min(ncore, cpu_count(), max(1, len(calcs)))
+    pool    = None
+    try:
+        if nworker > 1:
+            pool = Pool(nworker)
+        for batch in stored_logs(con, dicts, calcs, monoq, summary["skipped"], 16*nworker):
+            if pool:
+                done = pool.map(reread_log, batch, chunksize=4)
+            else:
+                done = [ reread_log(job) for job in batch ]
+            for job in done:
+                summary["read"] += 1
+                if job["results"] is not None:
+                    continue
+                reason = p4r.did_not_finish(job["msgs"])
+                if reason is not None:
+                    summary["failed"].append(( job["row"], reason ))
+                else:
+                    reason = "log file not correct"
+                    if len(job["msgs"]) > 0:
+                        reason += " (%s)" % job["msgs"][-1]
+                    summary["skipped"].append(( job["label"], reason ))
+    finally:
+        if pool:
+            pool.terminate()
+            pool.join()
+    return summary
+
+def set_aside_results(topdir:str, calcs:list)->list:
+    '''Rename the results.json files in the directories, below topdir,
+    of calcs, rows of select_calcs, to results.json.failed. Returns the
+    files that were renamed. Symbolic links are left alone.'''
+    moved = []
+    for row in calcs:
+        method, basis, calctype, system, index = row[1:6]
+        path = os.path.join(os.path.abspath(topdir), method + "-" + basis, calctype, system, index, results_json)
+        if os.path.isfile(path) and not os.path.islink(path):
+            os.rename(path, path + failed_ending)
+            moved.append(path)
+    return moved
 
 # ----------------------------------------------------------------------
 # Selecting calculations
@@ -1653,6 +1741,9 @@ def cmd_add(args):
         print("Added files to %d of those of which the log file is gone" % summary["completed"])
     if args.write_json:
         print("Wrote %d %s files" % ( summary["json"], results_json ))
+        if summary["moved_json"] > 0:
+            print("Renamed %d %s files of calculations that did not finish to %s%s" %
+                  ( summary["moved_json"], results_json, results_json, failed_ending ))
     if args.remove_files:
         if len(summary["remove_problems"]) == 0:
             print("Deleted %d files that are in the database now" % summary["removed"])
@@ -1761,20 +1852,47 @@ def cmd_sql(args):
 
 def cmd_remove(args):
     sel = get_selection(args)
-    if not any([ sel[key] is not None for key in sel ]):
-        raise DBError("Please select what to remove, with -method, -basis, -type, -system, -index or -sel. To remove all calculations use -system '*'.")
-    con = open_db(args.database, readonly=False)
+    if not args.failed and not any([ sel[key] is not None for key in sel ]):
+        raise DBError("Please select what to remove, with -method, -basis, -type, -system, -index or -sel. To remove all calculations use -system '*', to remove those that did not finish -failed.")
+    if args.dir is not None and not args.failed:
+        raise DBError("The flag -dir goes with -failed")
+    con = open_db(args.database, readonly=args.dry_run)
     try:
-        calcs = select_calcs(con, sel)
+        if args.failed:
+            summary = failed_calcs(con, sel, ncore=args.ncore)
+            calcs   = [ row for row, reason in summary["failed"] ]
+            print("Read %d log files, %d calculations did not finish" % ( summary["read"], len(calcs) ))
+            if len(summary["skipped"]) > 0:
+                print("%d calculations could not be checked or have a log file that is not correct for another reason, they are kept" %
+                      len(summary["skipped"]))
+            if len(summary["failed"]) + len(summary["skipped"]) > 0:
+                with open(args.log, "w") as outf:
+                    for row, reason in summary["failed"]:
+                        outf.write("%s-%s/%s/%s/%s: %s\n" % ( row[1:6] + ( reason, ) ))
+                    for label, reason in summary["skipped"]:
+                        outf.write("%s: kept, %s\n" % ( label, reason ))
+                print("Please check %s for the details" % args.log)
+        else:
+            calcs = select_calcs(con, sel)
         if len(calcs) == 0:
-            print("No calculations match the selection, nothing is removed")
+            if args.failed:
+                print("Nothing is removed")
+            else:
+                print("No calculations match the selection, nothing is removed")
             return
         print_counts([ row[1:5] for row in calcs ])
+        if args.dry_run:
+            print("These %d calculations would be removed from %s, nothing was changed" % ( len(calcs), args.database ))
+            return
         if not args.yes and not confirm("Remove these %d calculations from %s?" % ( len(calcs), args.database )):
             print("Nothing is removed")
             return
         nremoved = remove_calcs(con, [ row[0] for row in calcs ])
         print("Removed %d calculations from %s" % ( nremoved, args.database ))
+        if args.dir is not None:
+            moved = set_aside_results(args.dir, calcs)
+            print("Renamed %d %s files of these calculations below %s to %s%s" %
+                  ( len(moved), results_json, os.path.abspath(args.dir), results_json, failed_ending ))
         if args.compact:
             con.execute("VACUUM")
             print("Compacted the database")
@@ -2024,12 +2142,12 @@ def parse_args():
     p.set_defaults(func=cmd_create)
 
     p = sub.add_parser("add", help="Read Psi4 log files and add the correct calculations",
-                       description="Read the Psi4 log files below the directory METHOD-BASIS and add the calculations that are correct and complete to the database. Calculations that are in the database already are skipped, unless -update is given. No file on disk is changed, unless -write_json or -remove_files is given.")
+                       description="Read the Psi4 log files below the directory METHOD-BASIS and add the calculations that are correct and complete to the database. A calculation that did not finish, of which the log file ends before the result, is not added. Calculations that are in the database already are skipped, unless -update is given. No file on disk is changed, unless -write_json or -remove_files is given.")
     p.add_argument("database", metavar="DATABASE", help="The database")
     p.add_argument("-method", "--method", help="QM method", type=str, required=True)
     p.add_argument("-basis", "--basis", help="Basis set, including -fc for frozen core calculations", type=str, required=True)
     p.add_argument("-dir", "--dir", help="Directory in which the directory METHOD-BASIS is, default the current directory", type=str, default=".")
-    p.add_argument("-write_json", "--write_json", help="Write %s in the directory of each calculation that is added as well, for scripts that read it, like json2curve.py" % results_json, action="store_true")
+    p.add_argument("-write_json", "--write_json", help="Write %s in the directory of each calculation that is added as well, for scripts that read it, like json2curve.py. A %s of an earlier version in the directory of a calculation that did not finish is renamed to %s%s." % ( results_json, results_json, results_json, failed_ending ), action="store_true")
     p.add_argument("-update", "--update", help="Replace a calculation that is in the database if its log file, input script, output file (.out or -output.xyz) or ESP files on disk differ from those in the database, provided that the log file is correct. Without a log file on disk, the input script, output file and ESP files that are not in the database yet are added to the calculation, and files that differ from those in the database are left alone", action="store_true")
     p.add_argument("-remove_files", "--remove_files", help="Delete the log file, the input script, the output file (.out or -output.xyz) and the ESP files of the calculations that were added from disk. Only run_calcs.py -conf -db then sees that these calculations finished. The files are deleted per system, as soon as all its calculations are stored and committed. Each file is first read back from the database and compared to the file on disk, and no file of a system is deleted if any of them differs. Other files, like %s, and the directories are left." % results_json, action="store_true")
     p.add_argument("-level", "--level", help="Compression level of zstd, default %d" % default_level, type=int, default=default_level)
@@ -2061,9 +2179,15 @@ def parse_args():
     p.set_defaults(func=cmd_sql)
 
     p = sub.add_parser("remove", help="Remove calculations from a database",
-                       description="Remove the selected calculations with their files and energies from the database, after showing how many there are and asking for confirmation. Files on disk are not touched.")
+                       description="Remove the selected calculations with their files and energies from the database, after showing how many there are and asking for confirmation. With -failed the calculations that did not finish are removed. Files on disk are not touched, unless -dir is given.")
     p.add_argument("database", metavar="DATABASE", help="The database")
     add_selection_args(p)
+    p.add_argument("-failed", "--failed", help="Remove only the calculations, of the selection or else of the whole database, that did not finish: those of which the stored log file does not show the end of the calculation. An earlier version added such calculations with the energy and structure of the last step of the job. The log files are read again for this, which needs the Python modules of ACT-utilities.", action="store_true")
+    p.add_argument("-dir", "--dir", help="With -failed: rename %s of the calculations that are removed, in their directories below the directory METHOD-BASIS in this directory, to %s%s. As long as that file is there run_calcs.py takes the calculation for finished and does not run it again." % ( results_json, results_json, failed_ending ), type=str, default=None)
+    p.add_argument("-dry_run", "--dry_run", help="Only show what would be removed", action="store_true")
+    p.add_argument("-ncore", "--ncore", help="Number of cores to read log files with for -failed, default %d" % default_ncore, type=int, default=default_ncore)
+    defflog = "failed.log"
+    p.add_argument("-log", "--log", help="File for the list of calculations that did not finish, with the reason for each, default "+defflog, type=str, default=defflog)
     p.add_argument("-yes", "--yes", help="Do not ask for confirmation", action="store_true")
     p.add_argument("-compact", "--compact", help="Rewrite the database file afterwards to make it smaller. Without this the space is reused by calculations that are added later.", action="store_true")
     p.set_defaults(func=cmd_remove)

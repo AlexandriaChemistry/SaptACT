@@ -1999,3 +1999,285 @@ def test_molprop_sobol(tree, db, tmp_path, monkeypatch):
     content = read_bytes(files["sobol"])
     assert b"methanol#water" in content and b"InteractionEnergy" in content
     assert content == read_bytes(files["scans"])
+
+# ----------------------------------------------------------------------
+# Calculations that did not finish
+# ----------------------------------------------------------------------
+
+# The test calculations without SAPT: ( directory, method-basis, calc )
+esp_calc = ( os.path.join("HF-aug-cc-pvtz", "monomer-esp", "water", "0000"), "HF-aug-cc-pvtz", "esp" )
+sp_calc  = ( os.path.join("MP2-aug-cc-pvtz", "monomer-sp", "water", "0401"), "MP2-aug-cc-pvtz", "sp" )
+opt_calc = ( os.path.join("MP2-aug-cc-pvtz", "monomer-opt", "water", "0000"), "MP2-aug-cc-pvtz", "opt" )
+not_converged = "PsiException: Could not converge SCF iterations in 200 iterations.\n"
+
+def log_of(tree:str, calc:tuple)->tuple:
+    '''The path and the lines of the log file of a test calculation.'''
+    index   = os.path.basename(calc[0])
+    logfile = os.path.join(tree, calc[0], index + ".log.gz")
+    return logfile, p4r.read_log_lines(logfile)
+
+def read_lines(tree:str, calc:tuple, lines:list):
+    index = os.path.basename(calc[0])
+    return p4r.read_psi4_log(os.path.join(tree, calc[0], index + ".log.gz"), calc[1], calc[2],
+                            [ "water" ], monoq, index, "water", lines=lines)
+
+def first_line(lines:list, text:str)->int:
+    return [ i for i, line in enumerate(lines) if line.find(text) >= 0 ][0]
+
+def last_line(lines:list, text:str, end:int=None)->int:
+    return [ i for i, line in enumerate(lines[:end]) if line.find(text) >= 0 ][-1]
+
+def assert_did_not_finish(results, msgs:list, what:str):
+    assert results is None
+    assert p4r.did_not_finish(msgs) is not None and what in p4r.did_not_finish(msgs)
+
+def test_reader_optimization_that_did_not_finish(tree):
+    logfile, lines = log_of(tree, opt_calc)
+    results, msgs  = read_lines(tree, opt_calc, lines)
+    assert results == reference(opt_calc[0]) and p4r.did_not_finish(msgs) is None
+    final = first_line(lines, "Final optimized geometry and variables")
+    # A job that stopped during the optimization has printed energies
+    # and geometries of the steps it made
+    cut = lines[:final]
+    assert any([ line.find("Step    Total Energy") >= 0 for line in cut ])
+    assert any([ line.find("Geometry (in Angstrom)") >= 0 for line in cut ])
+    results, msgs = read_lines(tree, opt_calc, cut)
+    assert_did_not_finish(results, msgs, "no final optimized geometry")
+    # Psi4 went on with the energy of SCF iterations that did not
+    # converge: at the last step that is not a result,
+    scf = last_line(lines, "Energy and wave function converged", final)
+    results, msgs = read_lines(tree, opt_calc, lines[:scf+1] + [ not_converged ] + lines[scf+1:])
+    assert_did_not_finish(results, msgs, "did not converge")
+    # at an earlier step, or in what follows the optimization, it is
+    first = first_line(lines, "Energy and wave function converged")
+    assert first < scf
+    results, msgs = read_lines(tree, opt_calc, lines[:first+1] + [ not_converged ] + lines[first+1:])
+    assert results == reference(opt_calc[0])
+    results, msgs = read_lines(tree, opt_calc, lines + [ not_converged ])
+    assert results == reference(opt_calc[0])
+
+def test_reader_potential_that_did_not_finish(tree):
+    logfile, lines = log_of(tree, esp_calc)
+    variables      = first_line(lines, "Variable Map:")
+    energy         = last_line(lines, "Total Energy =")
+    assert energy < variables
+    # The job stopped before the potential was done: the last energy
+    # in the log file is not that of the final structure
+    results, msgs = read_lines(tree, esp_calc, lines[:variables])
+    assert_did_not_finish(results, msgs, "variables of Psi4")
+    results, msgs = read_lines(tree, esp_calc, lines[:energy+1])
+    assert_did_not_finish(results, msgs, "variables of Psi4")
+    # SCF iterations that did not converge
+    scf = last_line(lines, "Energy and wave function converged", variables)
+    results, msgs = read_lines(tree, esp_calc, lines[:scf+1] + [ not_converged ] + lines[scf+1:])
+    assert_did_not_finish(results, msgs, "did not converge")
+    # What the job does after the potential is not read: calculations
+    # in an electric field for the polarizability print energies and
+    # multipoles too
+    block = first_line(lines, "Multipole Moments:")
+    extra = [ line.replace("-76.0", "-77.0") for line in lines[energy:energy+1] ]
+    extra += [ line.replace("0.", "1.") for line in lines[block:block+12] ]
+    assert extra != lines[energy:energy+1] + lines[block:block+12]
+    results, msgs = read_lines(tree, esp_calc, lines + extra)
+    assert results == reference(esp_calc[0])
+
+def test_reader_single_point_that_did_not_finish(tree):
+    logfile, lines = log_of(tree, sp_calc)
+    results, msgs  = read_lines(tree, sp_calc, lines)
+    assert results == reference(sp_calc[0])
+    assert all([ "forces" in atom for atom in results["mols"][0]["atoms"] ])
+    gradient = first_line(lines, "-Total Gradient:")
+    energy   = last_line(lines, "Total Energy", gradient)
+    # The job stopped after the energy, before or in the gradient
+    for end in [ energy + 1, gradient, gradient + 1, gradient + 5 ]:
+        results, msgs = read_lines(tree, sp_calc, lines[:end])
+        assert_did_not_finish(results, msgs, "no gradient")
+    results, msgs = read_lines(tree, sp_calc, lines[:gradient + 6])
+    assert results == reference(sp_calc[0])
+
+def test_reader_finite_differences_that_did_not_finish():
+    logfile = os.path.join(findif, hi_dir, "0000.log.gz")
+    lines   = p4r.read_log_lines(logfile)
+    # A log file of which the beginning is gone and that ends in the
+    # displaced geometries: its first energy is not the result
+    start = first_line(lines, "FiniteDifference Computations") + 1
+    stop  = first_line(lines, "FiniteDifference Results")
+    results, msgs = read_hi(logfile, lines[start:stop])
+    assert_did_not_finish(results, msgs, "no gradient")
+    # With the end it is seen that the first calculation is not the
+    # one at the reference geometry, or that it is
+    second = [ i for i, line in enumerate(lines) if line.find("Geometry (in ") >= 0 ][1]
+    results, msgs = read_hi(logfile, lines[second-5:])
+    assert results is None and "reference geometry" in msgs[-1]
+    results, msgs = read_hi(logfile, lines[start:])
+    with open(os.path.join(findif, hi_dir, "results.json"), "r") as inf:
+        assert results == json.load(inf)
+
+def truncate_potential(tree:str):
+    '''Make the log file of the ESP calculation end before the
+    potential, as that of a job that stopped in the optimization.'''
+    index = os.path.basename(esp_calc[0])
+    rewrite_log(os.path.join(tree, esp_calc[0], index + ".log.gz"),
+                lambda content: content[:content.index(b"Variable Map:")])
+
+def test_add_skips_what_did_not_finish(tree, db):
+    truncate_potential(tree)
+    # The results of an earlier version, that took the last energy
+    resjson = os.path.join(tree, esp_calc[0], "results.json")
+    shutil.copyfile(os.path.join(data, esp_calc[0], "results.json"), resjson)
+    before  = snapshot(tree)
+    summary = add_all(db, tree)
+    assert summary["added"] == ncalc - 1 and summary["moved_json"] == 0
+    assert [ ( reason, os.path.relpath(path, tree) ) for reason, path, details in summary["skipped"] ] == \
+        [ ( "the calculation did not finish", esp_calc[0] ) ]
+    assert p4r.did_not_finish(summary["skipped"][0][2]) is not None
+    # No file is changed without write_json
+    assert snapshot(tree) == before
+    con = rdb.open_db(db)
+    assert rdb.select_calcs(con, { "type": [ "monomer-esp" ] }) == []
+    con.close()
+
+def test_write_json_not_for_what_did_not_finish(tree, db):
+    truncate_potential(tree)
+    resjson = os.path.join(tree, esp_calc[0], "results.json")
+    summary = add_all(db, tree, write_json=True)
+    assert summary["added"] == ncalc - 1 and summary["json"] == ncalc - 1 and summary["moved_json"] == 0
+    assert not os.path.exists(resjson) and not os.path.exists(resjson + rdb.failed_ending)
+    # A file of an earlier version is set aside
+    old = read_bytes(os.path.join(data, esp_calc[0], "results.json"))
+    with open(resjson, "wb") as outf:
+        outf.write(old)
+    summary = add_all(db, tree, write_json=True)
+    assert summary["added"] == 0 and summary["json"] == 0 and summary["moved_json"] == 1
+    assert not os.path.exists(resjson)
+    assert read_bytes(resjson + rdb.failed_ending) == old
+    # That of the other calculations stays
+    for reldir, lot, calc, system, index in calc_dirs(tree):
+        assert os.path.exists(os.path.join(tree, reldir, "results.json")) == ( reldir != esp_calc[0] )
+
+def replace_stored_log(path:str, calc_id:int, change):
+    '''Apply a change to the log file of a calculation in the database.'''
+    con = rdb.open_db(path, readonly=False)
+    try:
+        zs = rdb.Zstd()
+        name, content = rdb.read_file(con, rdb.Dictionaries(con, zs), calc_id, "log")
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM file WHERE calc_id = ? AND kind = 'log'", ( calc_id, ))
+        if change is not None:
+            # The log file is stored as it is without gzip
+            rdb.Writer(con, zs, rdb.default_level).insert_file(calc_id, "log", name, change(content))
+        con.execute("COMMIT")
+    finally:
+        con.close()
+
+def with_failed(path:str, tree:str)->dict:
+    '''Fill the database as an earlier version did: with an ESP
+    calculation and a single point calculation that did not finish,
+    and a calculation of which the log file is not there. Returns the
+    identifiers of those.'''
+    add_all(path, tree)
+    con = rdb.open_db(path)
+    ids = { calc[2]: rdb.select_calcs(con, { "type": [ "monomer-" + calc[2] ] })[0][0]
+            for calc in [ esp_calc, sp_calc, opt_calc ] }
+    con.close()
+    replace_stored_log(path, ids["esp"], lambda content: content[:content.index(b"Variable Map:")])
+    replace_stored_log(path, ids["sp"], lambda content: content[:content.index(b"-Total Gradient:")])
+    replace_stored_log(path, ids["opt"], None)
+    return ids
+
+def test_failed_calcs(tree, db):
+    ids = with_failed(db, tree)
+    con = rdb.open_db(db)
+    before  = content_of(con)
+    summary = rdb.failed_calcs(con, {}, monoq=monoq)
+    assert summary["read"] == ncalc - 1
+    assert sorted([ row[0] for row, reason in summary["failed"] ]) == sorted([ ids["esp"], ids["sp"] ])
+    for row, reason in summary["failed"]:
+        assert reason.startswith(p4r.not_finished)
+        assert ( "variables of Psi4" in reason ) == ( row[0] == ids["esp"] )
+        assert ( "no gradient" in reason ) == ( row[0] == ids["sp"] )
+    # A calculation without log file cannot be checked
+    assert summary["skipped"] == [ ( "MP2-aug-cc-pvtz/monomer-opt/water/0000", "no log file" ) ]
+    # Within a selection, and in parallel
+    summary = rdb.failed_calcs(con, { "method": [ "MP2" ] }, monoq=monoq, ncore=2)
+    assert [ row[0] for row, reason in summary["failed"] ] == [ ids["sp"] ]
+    summary = rdb.failed_calcs(con, { "method": [ "sapt*" ] }, monoq=monoq)
+    assert summary["read"] == 4 and summary["failed"] == [] and summary["skipped"] == []
+    # Nothing is changed
+    assert content_of(con) == before
+    con.close()
+
+def test_set_aside_results(tree, db, tmp_path):
+    add_all(db, tree, write_json=True)
+    con   = rdb.open_db(db)
+    calcs = rdb.select_calcs(con, { "type": [ "monomer-esp", "monomer-sp" ] })
+    con.close()
+    # A link is left alone, and a directory that is gone is no problem
+    spjson = os.path.join(tree, sp_calc[0], "results.json")
+    target = str(tmp_path / "elsewhere.json")
+    os.rename(spjson, target)
+    os.symlink(target, spjson)
+    moved = rdb.set_aside_results(tree, calcs)
+    assert moved == [ os.path.join(tree, esp_calc[0], "results.json") ]
+    assert not os.path.exists(moved[0]) and os.path.isfile(moved[0] + rdb.failed_ending)
+    assert os.path.islink(spjson) and os.path.isfile(target)
+    assert rdb.set_aside_results(str(tmp_path / "nothing"), calcs) == []
+
+def test_command_line_remove_failed(tree, db, tmp_path):
+    # The reader takes the compounds from ACT-utilities
+    pytest.importorskip("mol_csv_api")
+    ids = with_failed(db, tree)
+    cwd = str(tmp_path)
+    for reldir in [ esp_calc[0], sp_calc[0], opt_calc[0] ]:
+        shutil.copyfile(os.path.join(data, reldir, "results.json"), os.path.join(tree, reldir, "results.json"))
+    before = snapshot(tree)
+    size   = os.path.getsize(db)
+    # First only a look
+    run = run_script([ "remove", "test.db", "-failed", "-dry_run", "-dir", tree ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert "2 calculations did not finish" in run.stdout and "would be removed" in run.stdout
+    assert "1 calculations could not be checked" in run.stdout
+    with open(os.path.join(cwd, "failed.log"), "r") as inf:
+        log = inf.read().splitlines()
+    assert len(log) == 3
+    assert log[0].startswith("HF-aug-cc-pvtz/monomer-esp/water/0000: " + p4r.not_finished)
+    assert log[1].startswith("MP2-aug-cc-pvtz/monomer-sp/water/0401: " + p4r.not_finished)
+    assert log[2] == "MP2-aug-cc-pvtz/monomer-opt/water/0000: kept, no log file"
+    con = rdb.open_db(db)
+    assert len(rdb.select_calcs(con, {})) == ncalc
+    con.close()
+    assert snapshot(tree) == before
+    # Without confirmation nothing is removed
+    run = subprocess.run([ sys.executable, os.path.join(top, "results_db.py"), "remove", "test.db", "-failed" ],
+                         cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, input="no\n")
+    assert run.returncode == 0 and "Nothing is removed" in run.stdout
+    # -dir is for -failed only
+    run = run_script([ "remove", "test.db", "-system", "water", "-dir", tree, "-yes" ], cwd)
+    assert run.returncode != 0 and "-failed" in run.stderr
+    con = rdb.open_db(db)
+    assert len(rdb.select_calcs(con, {})) == ncalc
+    con.close()
+    # Within a selection
+    run = run_script([ "remove", "test.db", "-failed", "-method", "MP2", "-yes", "-log", "mp2.log" ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert "Removed 1 calculations" in run.stdout
+    assert snapshot(tree) == before
+    # The rest, with the results.json files in the directories
+    run = run_script([ "remove", "test.db", "-failed", "-yes", "-dir", tree, "-compact" ], cwd)
+    assert run.returncode == 0, run.stderr
+    assert "Removed 1 calculations" in run.stdout and "Renamed 1 results.json files" in run.stdout
+    assert os.path.getsize(db) < size
+    con = rdb.open_db(db)
+    left = [ row[0] for row in rdb.select_calcs(con, {}) ]
+    assert len(left) == ncalc - 2 and ids["opt"] in left and not ids["esp"] in left and not ids["sp"] in left
+    # Only the log file that this test took away is missed
+    problems = rdb.verify_db(con)
+    assert len(problems) == 1 and "no log file" in problems[0]
+    con.close()
+    after = snapshot(tree)
+    moved = os.path.join(esp_calc[0], "results.json")
+    assert after.pop(moved + rdb.failed_ending) == before.pop(moved)
+    assert after == before
+    # Nothing is left to remove
+    run = run_script([ "remove", "test.db", "-failed", "-yes" ], cwd)
+    assert run.returncode == 0 and "0 calculations did not finish" in run.stdout and "Nothing is removed" in run.stdout

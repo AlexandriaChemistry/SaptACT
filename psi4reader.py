@@ -1,13 +1,31 @@
 '''Reader of Psi4 log files: turns the log of a calculation made by
 run_calcs.py into the results dictionary that results_db.py stores, and
 that it writes as results.json with add -write_json. Nothing here
-changes directory or writes files.'''
+changes directory or writes files.
+
+A log file gives results only if it shows that the calculation
+finished. A job that stopped halfway leaves a log file with energies
+and coordinates as well, those of the last step it made, which are
+not the result of the calculation. What a finished calculation has
+printed is checked per type of calculation:
+
+opt     the final optimized geometry, after an SCF calculation
+        that converged
+esp     the variables of Psi4, which the job script of run_calcs.py
+        prints once the potential has been computed, after an SCF
+        calculation that converged
+sp      the gradient, which run_calcs.py computes in all single
+        point calculations: all forces, or with finite differences
+        of energies the energy without displacement
+SAPT    all the energy terms of the SAPT level'''
 
 import gzip, io, json, os, sys, zlib
 
 energies   = "energies"
 monoq_data = "alexandria.json"
 Bohr       = 0.529177
+# How the message starts that says that a calculation did not finish
+not_finished = "The calculation did not finish"
 au2Debye   = 2.5417464519
 au2DebAng  = 1.3450342976
 
@@ -154,6 +172,14 @@ def find_log(workdir:str, index:str):
         return gzfile, ""
     return None, "No log file in %s" % workdir
 
+def did_not_finish(msgs:list):
+    '''The message of the reader, among msgs, that says that the
+    calculation did not finish, or None if there is none.'''
+    for msg in msgs:
+        if msg.startswith(not_finished):
+            return msg
+    return None
+
 def results_ok(mydict:dict)->bool:
     '''Whether the results of a calculation have both energies and
     coordinates.'''
@@ -176,6 +202,8 @@ class Psi4Reader:
         self.logLines = []
         self.logFile  = ""
         self.sapt     = method.find("sapt") >= 0
+        # Whether the gradient is from finite differences of energies
+        self.findif   = False
         self.sapt_map = {}
         if self.sapt:
             self.sapt_map = get_sapt_map(method)
@@ -192,10 +220,33 @@ class Psi4Reader:
         if self.verbose:
             self.msgs.append("Read %d lines from %s" % ( len(self.logLines), self.logFile) )
 
+    def not_finished(self, what:str)->bool:
+        '''Note that the log file shows that the calculation did not
+        finish, such that there are no results. Returns False.'''
+        self.msgs.append("%s: %s in %s" % ( not_finished, what, self.logFile ))
+        return False
+
+    def scf_converged(self, end:int=None)->bool:
+        '''Whether the last SCF calculation before line end, by default
+        in the whole log file, converged. Job scripts for optimizations
+        tell Psi4 to go on when the SCF iterations do not converge
+        (fail_on_maxiter false); it then prints the exception in the
+        log file and uses the energy it has.'''
+        if end is None:
+            end = len(self.logLines)
+        for index in range(min(end, len(self.logLines))-1, -1, -1):
+            line = self.logLines[index]
+            if line.find("Could not converge SCF iterations") >= 0:
+                return False
+            if line.find("Energy") >= 0 and line.find("converged") >= 0:
+                return True
+        return True
+
     def read(self, calc:str, compounds:list, monoq:dict)->bool:
         '''Interpret the log file for a calculation of type calc, which
         is one of opt, sp, scans, sobol or esp, for a system consisting of
-        compounds. Returns whether there are correct results.'''
+        compounds. Returns whether there are correct results, which
+        includes that the calculation finished.'''
         for comp in compounds:
             if not comp in monoq:
                 self.msgs.append("Compound %s not found in %s" % ( comp, monoq_data ) )
@@ -222,9 +273,10 @@ class Psi4Reader:
             readOK = False
         return readOK
 
-    def read_electrostatics(self):
+    def read_electrostatics(self, end:int=None):
         '''The dipole and the traceless quadrupole of the last block of
-        multipole moments in the log file that has them. Psi4 prints a
+        multipole moments before line end, by default in the whole log
+        file, that has them. Psi4 prints a
         block for each density, for MP2 the SCF one first, as lines like
           Dipole X     :   electronic   nuclear   total
         in atomic units. The total is used, also when the electronic or
@@ -237,7 +289,7 @@ class Psi4Reader:
                        quad: [ "XY", "XZ", "YZ" ] }
         found = {}
         block = None
-        for myline in self.logLines:
+        for myline in self.logLines[:end]:
             line  = myline.strip()
             if line.startswith("Multipole Moments"):
                 block = {}
@@ -356,6 +408,7 @@ class Psi4Reader:
         freq        = "frequencies"
         inten       = "intensities"
         index       = 0
+        final       = None
         while index < len(self.logLines):
             line = self.logLines[index].strip()
             if line.find("Step    Total Energy") >= 0 and index+4 < len(self.logLines):
@@ -367,6 +420,7 @@ class Psi4Reader:
                     except ValueError:
                         self.msgs.append("Cannot read energy on line %s in %s" % ( index+4, self.logFile))
             elif line.find("Final optimized geometry and variables") >= 0:
+                final = index
                 index, logcoords = self.read_geometry(index)
                 continue
 
@@ -423,6 +477,12 @@ class Psi4Reader:
 
             index += 1
 
+        # The energy and the last geometry of an optimization that
+        # stopped halfway are not results
+        if final is None:
+            return self.not_finished("no final optimized geometry")
+        if not self.scf_converged(final):
+            return self.not_finished("the SCF iterations for the final optimized geometry did not converge")
         self.logcoordsToMydict(logcoords, monoq, compounds)
         self.mydict["jobtype"] = "Opt"
         return True
@@ -431,9 +491,25 @@ class Psi4Reader:
         if len(self.logLines) == 0:
             self.msgs.append("Empty or missing logfile %s" % self.logFile)
             return False
+        # The job script prints the variables of Psi4 when the potential
+        # has been computed. Without them the job stopped before that,
+        # for instance in the optimization that comes first, and the
+        # last energy and multipoles in the log file are not those of
+        # the final structure. What follows the variables, like the
+        # calculations in an electric field for the polarizability, is
+        # not read.
+        end = None
+        for ii in range(len(self.logLines)):
+            if self.logLines[ii].strip().startswith("Variable Map:"):
+                end = ii
+                break
+        if end is None:
+            return self.not_finished("the variables of Psi4, which the job prints after computing the potential, are missing")
+        if not self.scf_converged(end):
+            return self.not_finished("the SCF iterations of the calculation of the potential did not converge")
         logcoords = []
         index     = 0
-        while index < len(self.logLines):
+        while index < end:
             line = self.logLines[index].strip()
             if ((line.find("Total Energy              =") >= 0) or
                 (line.find("Total Energy =") >= 0)):
@@ -445,11 +521,11 @@ class Psi4Reader:
                         self.msgs.append("Cannot read energy on line %s in %s" % ( index, self.logFile))
                         return False
             if line.find("Geometry") >= 0 and line.find("==>") < 0:
-                index, logcoords = self.read_geometry(index)
+                index, logcoords = self.read_geometry(index, end)
             else:
                 index += 1
         self.mydict["jobtype"] = "Opt"
-        self.read_electrostatics()
+        self.read_electrostatics(end)
         self.logcoordsToMydict(logcoords, monoq, compounds)
         return True
 
@@ -460,8 +536,13 @@ class Psi4Reader:
         log files the number of lines. Returns -1 if the reference
         calculation cannot be identified.'''
         nlines = len(self.logLines)
-        if not any([ line.find("FiniteDifference Computations") >= 0 for line in self.logLines ]):
+        # Psi4 prints the energy at the reference geometry when all the
+        # displaced geometries are done. The beginning of the log file
+        # of a job that stopped may be missing.
+        findif = any([ line.find("Energy without displacement:") >= 0 for line in self.logLines ])
+        if not findif and not any([ line.find("FiniteDifference Computations") >= 0 for line in self.logLines ]):
             return nlines
+        self.findif = True
         geoms = [ i for i in range(nlines) if self.logLines[i].find("Geometry (in ") >= 0 ]
         end   = nlines
         if len(geoms) > 1:
@@ -476,7 +557,7 @@ class Psi4Reader:
                     pass
                 break
         if reference is None:
-            self.msgs.append("No energy without displacement for the finite differences in %s" % self.logFile)
+            self.not_finished("no energy without displacement for the finite differences")
             return -1
         for line in self.logLines[:end]:
             if line.lower().find("total energy") >= 0:
@@ -538,6 +619,13 @@ class Psi4Reader:
                         if not line.find("Delta") > 0:
                             self.msgs.append("Cannot read energy from line '%s' in %s" % ( line.strip(), self.logFile ) )
 
+        # run_calcs.py computes the gradient in all single point
+        # calculations, and that is the last thing the job does. With
+        # finite differences reference_lines has checked that the
+        # displaced geometries are done; the forces are not read then.
+        if not self.findif and ( len(logcoords) == 0 or
+                                 not all([ "forces" in atom for atom in logcoords ]) ):
+            return self.not_finished("no gradient")
         self.logcoordsToMydict(logcoords, monoq, compounds)
         self.mydict["jobtype"] = "SP"
         return True
