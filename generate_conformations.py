@@ -32,9 +32,15 @@ the equilibrium structure itself is written as the only one.
 All conformations of a compound are written to one file in sdf format,
 conf/monomer/compound.sdf, in which they are named compound_0000,
 compound_0001 and so on. The atoms are in the order of the structure in
-ACT-utilities.'''
+ACT-utilities.
 
-import argparse, os, sys
+With the flag -ff no conformations are generated. Instead the energy of
+each compound is minimized with an ACT force field, by the program
+alexandria minimize, starting from the structure in ACT-utilities. The
+minimized structure is added as one more conformation, the last, to the
+file with the conformations of the compound, which has to be there.'''
+
+import argparse, concurrent.futures, io, json, os, shutil, subprocess, sys, tempfile
 
 try:
     import numpy as np
@@ -59,6 +65,14 @@ MAX_PERMUTATIONS = 1000
 DEFAULT  = "ETKDG"
 FALLBACK = "distance geometry"
 INPUT    = "input structure"
+# With -ff: RMSD (Angstrom) below which the minimized structure is one
+# that the file has already, and below which the structure that ACT
+# started from is the input structure. The files have four decimals.
+SAME_IN_FILE = 1e-3
+# ACT gives coordinates in nm
+ANGSTROM = 10.0
+# The programs of ACT, in single and in double precision
+ALEXANDRIA = [ "alexandria", "alexandria_d" ]
 
 def read_selection(filename:str)->list:
     '''The compounds in a selection file, one per line. What follows
@@ -410,6 +424,15 @@ def count_conformations(filename:str)->int:
     with open(filename, "r") as inf:
         return sum(1 for line in inf if line.startswith("$$$$"))
 
+def without_properties(mol):
+    '''A copy of mol to write conformations with, without the properties
+    of the input structure, like an energy.'''
+    out = Chem.Mol(mol)
+    for prop in out.GetPropNames(includePrivate=False, includeComputed=False):
+        out.ClearProp(prop)
+    out.GetConformer().Set3D(True)
+    return out
+
 def write_conformations(mol, x, filename:str, compound:str):
     '''Write the conformations in x (n x natom x 3) of mol to one file in
     sdf format, named compound_0000, compound_0001 and so on. An existing
@@ -417,12 +440,8 @@ def write_conformations(mol, x, filename:str, compound:str):
     directory = os.path.dirname(filename)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    out = Chem.Mol(mol)
-    for prop in out.GetPropNames(includePrivate=False, includeComputed=False):
-        # Properties of the input structure, like an energy
-        out.ClearProp(prop)
+    out  = without_properties(mol)
     conf = out.GetConformer()
-    conf.Set3D(True)
     temp = filename + ".tmp"
     with Chem.SDWriter(temp) as writer:
         for index in range(x.shape[0]):
@@ -431,6 +450,266 @@ def write_conformations(mol, x, filename:str, compound:str):
             out.SetProp("_Name", "%s_%04d" % ( compound, index ))
             writer.write(out)
     os.replace(temp, filename)
+
+def superposed_rmsd(x, y)->float:
+    '''The RMSD between the structures x and y (natom x 3) after
+    superposition, with the atoms as they are numbered. Mirror images
+    are different structures.'''
+    both = np.array([ x, y ], dtype=float)
+    both = both - both.mean(axis=1, keepdims=True)
+    same = np.arange(both.shape[1]).reshape(1, -1)
+    return float(rmsd_to_all(both, 0, same, False)[1])
+
+def find_alexandria(program:str)->str:
+    '''The full path of the program alexandria of ACT, either the one
+    given or the first of ALEXANDRIA that is in the PATH. Returns None
+    if there is none.'''
+    for name in [ program ] if program else ALEXANDRIA:
+        found = shutil.which(name)
+        if found:
+            # The program is run in another directory
+            return os.path.abspath(found)
+    return None
+
+def failure_reason(output:str, status:int)->str:
+    '''Why a program of ACT failed, from what it printed: the lines that
+    start with Error, and what is in the block between dashed lines that
+    it ends with after a fatal error. The exit status if there is neither.
+    Of many reasons, like all the parameters that a force field lacks,
+    the first few are given.'''
+    most    = 4
+    reasons = []
+    inblock = False
+    skip    = ( "Program:", "Source file:", "Function:", "For more information", "the ACT website" )
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("-----"):
+            inblock = not inblock
+        elif ( ( line.startswith("Error") or ( inblock and line and not line.startswith(skip) ) )
+               and line not in reasons ):
+            reasons.append(line)
+    if not reasons:
+        reasons.append("exit status %d" % status)
+    elif len(reasons) > most:
+        reasons = reasons[:most] + [ "and %d more errors" % ( len(reasons) - most ) ]
+    return " ".join(reasons)
+
+def run_minimize(alexandria:str, forcefield:str, structure:str, charges:str=None, env:dict=None)->dict:
+    '''Minimize the energy of the structure in a file with a force field
+    of ACT, by alexandria minimize in a temporary directory. The charges
+    are generated by the force field, or taken from the molprop file
+    charges if that is given. All file names have to be absolute.
+    Returns what the program reports in JSON: whether the minimization
+    converged, the energies, the particles and their coordinates before
+    and after. Raises ValueError with the reason if that failed.'''
+    with tempfile.TemporaryDirectory(prefix="minimize-") as workdir:
+        command = [ alexandria, "minimize", "-ff", forcefield, "-f", structure,
+                    "-json", "minimize.json", "-c", "minimize.pdb", "-g", "minimize.log" ]
+        if charges:
+            command += [ "-charges", charges ]
+        try:
+            run = subprocess.run(command, cwd=workdir, env=env, stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, errors="replace")
+        except OSError as err:
+            raise ValueError("cannot run %s: %s" % ( alexandria, err.strerror if err.strerror else str(err) ))
+        jsonfile = os.path.join(workdir, "minimize.json")
+        if run.returncode != 0 or not os.path.isfile(jsonfile):
+            # ACT gives the reason on a line of its own, in the log file too
+            output = run.stdout + "\n" + run.stderr
+            try:
+                with open(os.path.join(workdir, "minimize.log"), "r", errors="replace") as inf:
+                    output += "\n" + inf.read()
+            except OSError:
+                pass
+            raise ValueError("alexandria minimize failed. %s" % failure_reason(output, run.returncode))
+        try:
+            with open(jsonfile, "r") as inf:
+                return json.load(inf)["minimize"]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise ValueError("cannot interpret the output of alexandria minimize")
+
+def minimized_structure(result:dict, mol)->tuple:
+    '''The coordinates (natom x 3, Angstrom) of the atoms of mol in the
+    minimized structure in result, what run_minimize returned, without
+    the shells and virtual sites of the force field, and the potential
+    energy (kJ/mol, None if it is not given). Raises ValueError with the
+    reason if there is no minimized structure of mol: the minimization
+    did not converge, or ACT has other atoms than mol.'''
+    if not result.get("converged", False):
+        raise ValueError("the minimization did not converge (%s)" % str(result.get("status", "no status")))
+    try:
+        particles = result["molecule"]["particles"]
+        atoms     = [ i for i, p in enumerate(particles) if p["particletype"] == "Atom" ]
+        numbers   = [ int(particles[i]["atomicnumber"]) for i in atoms ]
+        unit      = result["coordinates"]["unit"]
+        before    = np.array(result["coordinates"]["before"], dtype=float).reshape(len(particles), 3)[atoms]
+        after     = np.array(result["coordinates"]["after"], dtype=float).reshape(len(particles), 3)[atoms]
+    except (KeyError, TypeError, ValueError, IndexError):
+        raise ValueError("cannot interpret the output of alexandria minimize")
+    if unit != "nm":
+        raise ValueError("alexandria minimize gives coordinates in %s, expected nm" % str(unit))
+    if numbers != [ atom.GetAtomicNum() for atom in mol.GetAtoms() ]:
+        raise ValueError("alexandria minimize has other atoms than the input structure, or in another order")
+    # ACT moves the center of mass to the origin, no more than that
+    if superposed_rmsd(mol.GetConformer().GetPositions(), ANGSTROM*before) > SAME_IN_FILE:
+        raise ValueError("alexandria minimize did not start from the input structure")
+    if not np.all(np.isfinite(after)):
+        raise ValueError("alexandria minimize gives coordinates that are not numbers")
+    energy = None
+    try:
+        epot = result["Energies after"]["EPOT"]
+        if epot["unit"] == "kJ/mol":
+            energy = float(epot["value"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    return ANGSTROM*after, energy
+
+def read_conformations(filename:str, mol)->tuple:
+    '''The text of a file with conformations of mol and the coordinates
+    of the structures in it (n x natom x 3). Raises ValueError with the
+    reason if the file cannot be read or has other atoms than mol, in
+    which case it was made for another structure of the compound.'''
+    try:
+        with open(filename, "r") as inf:
+            text = inf.read()
+    except (OSError, UnicodeDecodeError) as err:
+        raise ValueError("cannot read %s: %s" % ( filename, err.strerror if isinstance(err, OSError) and err.strerror else str(err) ))
+    if text.strip() and not text.rstrip().endswith("$$$$"):
+        raise ValueError("%s does not end with $$$$, it is not complete" % filename)
+    numbers  = [ atom.GetAtomicNum() for atom in mol.GetAtoms() ]
+    supplier = Chem.SDMolSupplier()
+    supplier.SetData(text, sanitize=False, removeHs=False)
+    x = []
+    for index, conf in enumerate(supplier):
+        if conf is None or conf.GetNumConformers() == 0:
+            raise ValueError("cannot interpret structure %d in %s" % ( index, filename ))
+        if [ atom.GetAtomicNum() for atom in conf.GetAtoms() ] != numbers:
+            raise ValueError("structure %d in %s has other atoms than the input structure, or in another order" % ( index, filename ))
+        x.append(conf.GetConformer().GetPositions())
+    return text, np.array(x, dtype=float).reshape(-1, len(numbers), 3)
+
+def add_conformation(mol, x, filename:str, compound:str, items:dict=None)->tuple:
+    '''Add the structure x (natom x 3) of mol to the end of an existing
+    file with conformations, with the next number in its name, e.g.
+    compound_0100 after a hundred conformations, and with the data items
+    given. What is in the file stays as it is. The structure is not
+    added if the file has it already, within SAME_IN_FILE after
+    superposition. Returns the number of the structure in the file,
+    counted from zero, and whether it was added. Raises ValueError with
+    the reason if it cannot be added.'''
+    text, present = read_conformations(filename, mol)
+    for index in range(present.shape[0]):
+        if superposed_rmsd(present[index], x) <= SAME_IN_FILE:
+            return index, False
+    index = present.shape[0]
+    if index >= 10000:
+        raise ValueError("%s is full, the structures are numbered with four digits" % filename)
+    out  = without_properties(mol)
+    conf = out.GetConformer()
+    for i in range(out.GetNumAtoms()):
+        conf.SetAtomPosition(i, [ float(c) for c in x[i] ])
+    out.SetProp("_Name", "%s_%04d" % ( compound, index ))
+    for key, value in ( items or {} ).items():
+        out.SetProp(key, str(value))
+    record = io.StringIO()
+    with Chem.SDWriter(record) as writer:
+        writer.write(out)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    # The file is replaced once the new one is complete
+    temp = filename + ".tmp"
+    with open(temp, "w") as outf:
+        outf.write(text + record.getvalue())
+    os.replace(temp, filename)
+    return index, True
+
+def add_minimized(names:list, act_mols, compounds:str, outdir:str, alexandria:str,
+                  forcefield:str, charges:str=None, ncores:int=0, isomers:bool=False)->int:
+    '''Minimize the energy of the compounds in names with the ACT force
+    field in the file forcefield, starting from their structures in the
+    directory compounds, and add each minimized structure to the file
+    with conformations of the compound in outdir, see add_conformation.
+    A structure in which the chirality or the configuration of a double
+    bond differs from the input structure, because the force field has
+    its minimum at another isomer, is added only if isomers is set.
+    The program alexandria is run ncores times at the same time, 0 means
+    as many as there are cores. Prints what happened for each compound.
+    Returns the number of compounds without minimized structure in their
+    file.'''
+    forcefield = os.path.abspath(forcefield)
+    if charges:
+        charges = os.path.abspath(charges)
+    nproc = ncores if ncores > 0 else ( os.cpu_count() or 1 )
+    env   = dict(os.environ)
+    if nproc > 1:
+        # One core for each minimization
+        env.setdefault("OMP_NUM_THREADS", "1")
+    added, present, failed = 0, 0, []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=nproc) as pool:
+        # Start the minimizations of the compounds that can get a
+        # structure; the rest is done here, in the order of the selection
+        jobs = []
+        for name in names:
+            filename = conformation_file(outdir, name)
+            try:
+                if not os.path.isfile(filename):
+                    raise ValueError("no file %s with conformations to add the minimized structure to. Run this script without -ff first." % filename)
+                amol = act_mols.find_mol(name)
+                if not amol:
+                    raise ValueError("not found in alexandria.json")
+                structure = os.path.abspath(os.path.join(compounds, amol.filename))
+                mol       = read_structure(structure)
+                jobs.append(( name, filename, mol, None,
+                              pool.submit(run_minimize, alexandria, forcefield, structure, charges, env) ))
+            except ValueError as err:
+                jobs.append(( name, filename, None, str(err), None ))
+        for name, filename, mol, error, job in jobs:
+            try:
+                if error:
+                    raise ValueError(error)
+                try:
+                    result    = job.result()
+                except KeyboardInterrupt:
+                    # Do not start the minimizations that are waiting
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise
+                x, energy     = minimized_structure(result, mol)
+                x0            = mol.GetConformer().GetPositions()
+                bonds, angles = internal_coordinates(mol)
+                bond0, angle0 = measure(x0, bonds, angles)
+                if np.any(bond0 <= 0) or np.any(angle0 <= 0):
+                    raise ValueError("atoms on top of each other in the input structure")
+                other = stereo(mol, x) != stereo(mol, x0)
+                if other and not isomers:
+                    raise ValueError("the minimized structure is another isomer: its chirality or the configuration of a double bond differs from the input structure. Not added, use -isomers to add such structures.")
+                items = { "program": "alexandria minimize", "forcefield": os.path.basename(forcefield) }
+                if result.get("Checksum"):
+                    items["checksum"] = result["Checksum"]
+                if energy is not None:
+                    items["energy"]      = "%.4f" % energy
+                    items["energy_unit"] = "kJ/mol"
+                if other:
+                    items["isomer"] = "chirality or configuration of a double bond differs from the input structure"
+                index, isnew = add_conformation(mol, x, filename, name, items)
+            except ValueError as err:
+                print("%s: %s" % ( name, str(err) ))
+                failed.append(name)
+                continue
+            if not isnew:
+                print("%s: the minimized structure is structure %s_%04d in %s already, not added." % ( name, name, index, filename ))
+                present += 1
+                continue
+            added += 1
+            dr, da = deviations(x.reshape(1, -1, 3), bonds, angles, bond0, angle0)
+            print("%s: minimized structure added to %s as %s_%04d. It is %.3f Angstrom (RMSD) from the input structure; largest deviations: bond %.1f%%, angle %.1f%%.%s" %
+                  ( name, filename, name, index, superposed_rmsd(x0, x), 100*dr[0], 100*da[0],
+                    " It is another isomer: the chirality or the configuration of a double bond differs." if other else "" ))
+    print("Added the minimized structure of %s to the files in %s." % ( count(added, "compound"), outdir ))
+    if present > 0:
+        print("%s had it already." % count(present, "compound"))
+    if failed:
+        print("No minimized structure for %s: %s" % ( count(len(failed), "compound"), " ".join(failed) ))
+    return len(failed)
 
 def act_utilities(compounds:str)->tuple:
     '''The compound database of ACT-utilities and the directory with the
@@ -474,10 +753,21 @@ def parse_args(argv=None):
     seed = 1
     parser.add_argument("-seed", "--seed", help="Random number seed, the same seed gives the same conformations. Use -1 for a different result every time. Default "+str(seed), type=int, default=seed)
     ncores = 0
-    parser.add_argument("-ncores", "--ncores", help="Number of cores for the embedding, 0 means all there are. Default "+str(ncores), type=int, default=ncores)
+    parser.add_argument("-ncores", "--ncores", help="Number of cores for the embedding, or with -ff the number of minimizations that run at the same time, 0 means all there are. Default "+str(ncores), type=int, default=ncores)
     parser.add_argument("-force", "--force", help="Replace the conformations of compounds that have a file with them already. By default such compounds are skipped.", action="store_true")
     parser.add_argument("-v", "--verbose", help="Print the messages of RDKit", action="store_true")
+    parser.add_argument("-ff", "--forcefield", help="ACT force field file. With this flag no conformations are generated. Instead the energy of each compound is minimized with this force field by alexandria minimize, starting from the input structure, and the minimized structure is added as one more conformation, with the next number, to the end of the file of the compound in the directory of -o. That file has to be there and is not changed otherwise. A structure that the file has already, for instance from an earlier run with the same force field, is not added again. Structures for which the minimization does not converge are not added, and neither are those that are another isomer, see -isomers. The limits of -bondtol, -angletol and -improper do not apply, the deviations of the bonds and angles from the input structure are printed", type=str, default=None)
+    parser.add_argument("-charges", "--charges", help="With -ff: molprop file with the charges of the compounds, passed on to alexandria minimize. By default the charges are generated by the force field", type=str, default=None)
+    parser.add_argument("-isomers", "--isomers", help="With -ff: add the minimized structure also if it is another isomer than the input structure, with another chirality or another configuration of a double bond, which happens when the force field has its minimum there. By default such structures are not added", action="store_true")
+    parser.add_argument("-alexandria", "--alexandria", help="With -ff: the program of ACT to run. Default the first of "+" and ".join(ALEXANDRIA)+" that is found in the PATH", type=str, default=None)
     args = parser.parse_args(argv)
+    if args.forcefield is None:
+        for flag, value in [ ( "-charges", args.charges ), ( "-alexandria", args.alexandria ),
+                             ( "-isomers", args.isomers if args.isomers else None ) ]:
+            if value is not None:
+                parser.error("%s is for use with -ff" % flag)
+    elif args.force:
+        parser.error("-force cannot be used with -ff: conformations are not replaced, and a minimized structure that is in the file is not added again")
     if args.nconf < 1:
         parser.error("-nconf should be at least 1")
     if args.nconf > 10000:
@@ -491,7 +781,8 @@ def parse_args(argv=None):
     return args
 
 def main(argv=None)->int:
-    '''Returns the number of compounds in the selection without conformations.'''
+    '''Returns the number of compounds in the selection without conformations,
+    or with -ff without minimized structure.'''
     args = parse_args(argv)
     if not args.verbose:
         RDLogger.DisableLog("rdApp.*")
@@ -499,9 +790,22 @@ def main(argv=None)->int:
         names = read_selection(args.monomers)
     except (OSError, UnicodeDecodeError) as err:
         sys.exit("Cannot read the selection file %s: %s" % ( args.monomers, err.strerror if isinstance(err, OSError) and err.strerror else str(err) ))
+    alexandria = None
+    if args.forcefield is not None:
+        for what, filename in [ ( "force field", args.forcefield ), ( "charges", args.charges ) ]:
+            if filename is not None and not os.path.isfile(filename):
+                sys.exit("No %s file %s" % ( what, filename ))
+        alexandria = find_alexandria(args.alexandria)
+        if alexandria is None:
+            sys.exit("Cannot find the program %s of ACT, which -ff needs. Give its location with -alexandria." %
+                     ( args.alexandria if args.alexandria else " or ".join(ALEXANDRIA) ))
     act_mols, compounds = act_utilities(args.compounds)
     print("There are %s in the selection %s" % ( count(len(names), "compound"), args.monomers ))
     print("Input structures from %s" % compounds)
+    if args.forcefield is not None:
+        print("Minimizing with the force field %s by %s" % ( args.forcefield, alexandria ))
+        return add_minimized(names, act_mols, compounds, args.outdir, alexandria,
+                             args.forcefield, args.charges, args.ncores, args.isomers)
     done, present, failed, fallback, inputonly = 0, 0, [], [], []
     for name in names:
         filename = conformation_file(args.outdir, name)
