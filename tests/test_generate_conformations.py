@@ -492,3 +492,462 @@ def test_command_line_errors(tmp_path):
         assert run.returncode != 0 and not "Traceback" in run.stderr
         assert "Cannot read the selection file %s" % selection in run.stderr
     assert not os.path.exists(os.path.join(cwd, "conf"))
+
+# ----------------------------------------------------------------------
+# Minimized structures (-ff). The program alexandria is replaced by a
+# script that does what the "force field", a file in JSON, tells it to:
+# scale the structure, mirror it, fail and so on. It writes what
+# alexandria minimize -json writes, with a shell after each atom.
+# ----------------------------------------------------------------------
+
+STUB = '''#!%s
+import json, sys
+args = sys.argv[1:]
+assert args[0] == "minimize"
+opt = { args[i]: args[i+1] for i in range(1, len(args), 2) }
+with open(opt["-ff"]) as inf:
+    ff = json.load(inf)
+if "record" in ff:
+    with open(ff["record"], "a") as outf:
+        outf.write(" ".join(args) + "\\n")
+if "fatal" in ff:
+    sys.stderr.write("-------------\\nProgram:     alexandria minimize\\nSource file: forcefield_xml.cpp (line 577)\\n"
+                     "Function:    void processTree()\\nInternal error (bug):\\n%%s\\n"
+                     "For more information and tips for troubleshooting, please check\\n"
+                     "the ACT website at https://github.com/AlexandriaChemistry/ACT/\\n-------------\\n" %% ff["fatal"])
+    sys.exit(1)
+if "error" in ff:
+    sys.stderr.write("Error - Missing parameter in force field: %%s\\nError: Cannot make topology for\\n" %% ff["error"])
+    sys.exit(1)
+with open(opt["-f"]) as inf:
+    lines = inf.read().splitlines()
+natom   = int(lines[3][0:3])
+number  = { "H": 1, "C": 6, "N": 7, "O": 8, "S": 16, "I": 53 }
+elem, x = [], []
+for line in lines[4:4+natom]:
+    x.append([ float(line[0:10]), float(line[10:20]), float(line[20:30]) ])
+    elem.append(line[31:34].strip())
+center = [ sum(c[m] for c in x)/natom for m in range(3) ]
+shift  = ff.get("shift", 0.0)
+before = [ [ ( c[m] - center[m] + shift )/10 for m in range(3) ] for c in x ]
+after  = [ [ ff.get("scale", 1.0)*c[m] for m in range(3) ] for c in before ]
+if ff.get("mirror", False):
+    after = [ [ -c[0], c[1], c[2] ] for c in after ]
+order  = list(range(natom))
+if ff.get("reverse", False):
+    order.reverse()
+particles, cbefore, cafter = [], [], []
+for i in order:
+    particles.append({ "element": elem[i], "atomicnumber": number[elem[i]], "particletype": "Atom" })
+    cbefore.append(before[i])
+    cafter.append(after[i])
+    particles.append({ "element": elem[i], "atomicnumber": number[elem[i]], "particletype": "Shell" })
+    cbefore.append(before[i])
+    cafter.append([ c + 0.01 for c in after[i] ])
+converged = ff.get("converged", True)
+result = { "Checksum": ff.get("checksum", "abc123"), "status": "OK" if converged else "Too many iterations",
+           "converged": converged,
+           "Energies after": { "EPOT": { "value": ff.get("energy", -12.5), "unit": "kJ/mol" } },
+           "molecule": { "particles": particles },
+           "coordinates": { "unit": ff.get("unit", "nm"), "before": cbefore, "after": cafter } }
+with open(opt["-json"], "w") as outf:
+    json.dump({ "minimize": result }, outf)
+'''
+
+def stub_alexandria(directory)->str:
+    '''A program to use instead of alexandria'''
+    name = os.path.join(str(directory), "alexandria")
+    with open(name, "w") as outf:
+        outf.write(STUB % sys.executable)
+    os.chmod(name, 0o755)
+    return name
+
+def force_field(directory, name:str="ff.xml", **settings)->str:
+    '''A "force field" for the stub'''
+    import json
+    filename = os.path.join(str(directory), name)
+    with open(filename, "w") as outf:
+        json.dump(settings, outf)
+    return filename
+
+class Names:
+    '''Instead of the compounds of ACT-utilities: those in tests/compounds'''
+    class Compound:
+        def __init__(self, name:str):
+            self.filename = name + ".sdf"
+
+    def find_mol(self, name:str):
+        if os.path.isfile(os.path.join(compounds, name + ".sdf")):
+            return Names.Compound(name)
+        return None
+
+def conformation_files(directory, names:list, nconf:int=3)->dict:
+    '''Files with conformations of the compounds, and their content'''
+    outdir = os.path.join(str(directory), "conf", "monomer")
+    text   = {}
+    for name in names:
+        mol      = structure(name)
+        x, stats = generate(mol, nconf=nconf, ntry=10*nconf)
+        assert x.shape[0] == nconf
+        filename = gc.conformation_file(outdir, name)
+        gc.write_conformations(mol, x, filename, name)
+        with open(filename) as inf:
+            text[name] = inf.read()
+    return outdir, text
+
+def rotated(x):
+    '''The structure somewhere else'''
+    c, s = np.cos(0.7), np.sin(0.7)
+    return x @ np.array([ [ c, -s, 0 ], [ s, c, 0 ], [ 0, 0, 1 ] ]) + np.array([ 1.5, -2.0, 0.5 ])
+
+def test_superposed_rmsd():
+    x = structure("alanine").GetConformer().GetPositions()
+    assert gc.superposed_rmsd(x, x) == pytest.approx(0, abs=1e-6)
+    assert gc.superposed_rmsd(x, rotated(x)) == pytest.approx(0, abs=1e-6)
+    # A mirror image is another structure, but not for a planar compound
+    assert gc.superposed_rmsd(x, x*np.array([ -1, 1, 1 ])) > 0.1
+    w = structure("water").GetConformer().GetPositions()
+    assert gc.superposed_rmsd(w, w*np.array([ -1, 1, 1 ])) == pytest.approx(0, abs=1e-6)
+    # Atoms count as numbered
+    assert gc.superposed_rmsd(w, w[[ 2, 1, 0 ]]) > 0.1
+    moved       = np.array(x)
+    moved[0, 0] += 0.5
+    assert 0.01 < gc.superposed_rmsd(x, moved) < 0.5
+
+def test_failure_reason():
+    assert gc.failure_reason("Welcome\nbla\n", 3) == "exit status 3"
+    out = "Welcome\nError - Missing parameter in force field: BONDS c3:h\nError - Missing parameter in force field: BONDS c3:h\nError: Cannot make topology for\nThanks\n"
+    assert gc.failure_reason(out, 1) == "Error - Missing parameter in force field: BONDS c3:h Error: Cannot make topology for"
+    out = ( "noise\n-----\nProgram:     alexandria minimize\nSource file: a.cpp (line 5)\nFunction:    void f()\n"
+            "Internal error (bug):\nEntries stack is empty.\nFor more information and tips\nthe ACT website\n-----\nmore noise\n" )
+    assert gc.failure_reason(out, 1) == "Internal error (bug): Entries stack is empty."
+    out = "".join("Error - Missing parameter %d\n" % i for i in range(10))
+    assert gc.failure_reason(out, 1).endswith("Error - Missing parameter 3 and 6 more errors")
+
+def test_add_conformation(tmp_path):
+    outdir, text = conformation_files(tmp_path, [ "ethanol-trans" ])
+    filename = gc.conformation_file(outdir, "ethanol-trans")
+    mol      = structure("ethanol-trans")
+    x0       = mol.GetConformer().GetPositions()
+    x        = 1.03*x0
+    index, added = gc.add_conformation(mol, x, filename, "ethanol-trans", { "program": "alexandria minimize", "energy": "-1.5" })
+    assert ( index, added ) == ( 3, True )
+    assert os.listdir(outdir) == [ "ethanol-trans.sdf" ]
+    # What was there is as it was, with one structure after it
+    after = open(filename).read()
+    assert after.startswith(text["ethanol-trans"])
+    assert after[len(text["ethanol-trans"]):].count("$$$$") == 1
+    confs = read_conformations(filename)
+    assert [ c.GetProp("_Name") for c in confs ] == [ "ethanol-trans_%04d" % i for i in range(4) ]
+    last  = confs[-1]
+    assert last.GetConformer().GetPositions() == pytest.approx(x, abs=1e-4)
+    assert [ a.GetSymbol() for a in last.GetAtoms() ] == [ a.GetSymbol() for a in mol.GetAtoms() ]
+    assert last.GetNumBonds() == mol.GetNumBonds()
+    assert last.GetPropsAsDict() == { "program": "alexandria minimize", "energy": -1.5 }
+    assert list(confs[0].GetPropNames()) == []
+    # The same structure is not added again, wherever it is
+    assert gc.add_conformation(mol, rotated(x), filename, "ethanol-trans") == ( 3, False )
+    assert gc.add_conformation(mol, confs[1].GetConformer().GetPositions(), filename, "ethanol-trans") == ( 1, False )
+    assert open(filename).read() == after
+    # but another one is, also without the end of the last line
+    with open(filename, "w") as outf:
+        outf.write(after.rstrip("\n"))
+    assert gc.add_conformation(mol, 0.97*x0, filename, "ethanol-trans") == ( 4, True )
+    assert open(filename).read().startswith(after)
+    assert len(read_conformations(filename)) == 5
+    # The input molecule is not changed
+    assert mol.GetConformer().GetPositions() == pytest.approx(x0)
+    assert not mol.HasProp("program")
+
+def test_add_conformation_refused(tmp_path):
+    outdir, text = conformation_files(tmp_path, [ "water", "ethanol-trans" ])
+    water   = gc.conformation_file(outdir, "water")
+    ethanol = structure("ethanol-trans")
+    x       = 1.03*ethanol.GetConformer().GetPositions()
+    # A file for other atoms
+    with pytest.raises(ValueError, match="other atoms"):
+        gc.add_conformation(ethanol, x, water, "ethanol-trans")
+    assert open(water).read() == text["water"]
+    # No file, a file that is not complete, and one that is no sdf
+    with pytest.raises(ValueError, match="cannot read"):
+        gc.add_conformation(ethanol, x, os.path.join(outdir, "nosuch.sdf"), "ethanol-trans")
+    filename = gc.conformation_file(outdir, "ethanol-trans")
+    cut      = text["ethanol-trans"].rstrip()[:-4]
+    for content, message in [ ( cut, "not complete" ), ( "not a structure\n$$$$\n", "cannot interpret structure 0" ) ]:
+        with open(filename, "w") as outf:
+            outf.write(content)
+        with pytest.raises(ValueError, match=message):
+            gc.add_conformation(ethanol, x, filename, "ethanol-trans")
+        assert open(filename).read() == content
+    assert sorted(os.listdir(outdir)) == [ "ethanol-trans.sdf", "water.sdf" ]
+
+def minimize_result(mol, x, converged:bool=True)->dict:
+    '''What alexandria minimize reports for a structure x (Angstrom) of mol'''
+    x0        = mol.GetConformer().GetPositions()
+    particles = []
+    before    = []
+    after     = []
+    for i, atom in enumerate(mol.GetAtoms()):
+        particles.append({ "atomicnumber": atom.GetAtomicNum(), "particletype": "Atom" })
+        before.append([ c/10 for c in x0[i] ])
+        after.append([ c/10 for c in x[i] ])
+        if atom.GetAtomicNum() > 1:
+            particles.append({ "atomicnumber": atom.GetAtomicNum(), "particletype": "VSite" })
+            before.append([ 0.0, 0.0, 0.0 ])
+            after.append([ 9.0, 9.0, 9.0 ])
+    return { "converged": converged, "status": "OK" if converged else "Too many iterations",
+             "Energies after": { "EPOT": { "value": -3.25, "unit": "kJ/mol" } },
+             "molecule": { "particles": particles },
+             "coordinates": { "unit": "nm", "before": before, "after": after } }
+
+def test_minimized_structure():
+    mol = structure("ethanol-trans")
+    x0  = mol.GetConformer().GetPositions()
+    x   = 1.02*x0
+    # Atoms only, in Angstrom
+    got, energy = gc.minimized_structure(minimize_result(mol, x), mol)
+    assert got == pytest.approx(x) and got.shape == x0.shape
+    assert energy == -3.25
+    # No energy, or another unit
+    result = minimize_result(mol, x)
+    result["Energies after"]["EPOT"]["unit"] = "Hartree"
+    assert gc.minimized_structure(result, mol)[1] is None
+    del result["Energies after"]
+    assert gc.minimized_structure(result, mol)[1] is None
+    with pytest.raises(ValueError, match="did not converge .Too many iterations"):
+        gc.minimized_structure(minimize_result(mol, x, False), mol)
+    # Another compound, other coordinates to start from, another unit
+    with pytest.raises(ValueError, match="other atoms"):
+        gc.minimized_structure(minimize_result(structure("water"), x[:3]), mol)
+    result = minimize_result(mol, x)
+    result["coordinates"]["before"][0][0] += 0.05
+    with pytest.raises(ValueError, match="did not start from the input structure"):
+        gc.minimized_structure(result, mol)
+    result = minimize_result(mol, x)
+    result["coordinates"]["unit"] = "Angstrom"
+    with pytest.raises(ValueError, match="coordinates in Angstrom"):
+        gc.minimized_structure(result, mol)
+    result = minimize_result(mol, x)
+    result["coordinates"]["after"][2][1] = float("nan")
+    with pytest.raises(ValueError, match="not numbers"):
+        gc.minimized_structure(result, mol)
+    # Output that is not what it should be
+    for broken in [ {}, { "converged": True }, { "converged": True, "molecule": { "particles": [ {} ] } } ]:
+        with pytest.raises(ValueError, match="cannot interpret|did not converge"):
+            gc.minimized_structure(broken, mol)
+    result = minimize_result(mol, x)
+    result["coordinates"]["after"].pop()
+    with pytest.raises(ValueError, match="cannot interpret"):
+        gc.minimized_structure(result, mol)
+
+def test_run_minimize(tmp_path):
+    alexandria = stub_alexandria(tmp_path)
+    record     = str(tmp_path / "record.txt")
+    sdf        = os.path.join(compounds, "water.sdf")
+    result     = gc.run_minimize(alexandria, force_field(tmp_path, record=record), sdf,
+                                 str(tmp_path / "charges.xml"))
+    assert result["converged"] and len(result["molecule"]["particles"]) == 6
+    # The charges are passed on, and nothing is left behind
+    assert "-charges %s" % str(tmp_path / "charges.xml") in open(record).read()
+    assert sorted(os.listdir(str(tmp_path))) == [ "alexandria", "ff.xml", "record.txt" ]
+    with pytest.raises(ValueError, match="alexandria minimize failed. Error - Missing parameter in force field: BONDS Error: Cannot make topology for"):
+        gc.run_minimize(alexandria, force_field(tmp_path, error="BONDS"), sdf)
+    with pytest.raises(ValueError, match="failed. Internal error .bug.: Entries stack is empty"):
+        gc.run_minimize(alexandria, force_field(tmp_path, fatal="Entries stack is empty"), sdf)
+    with pytest.raises(ValueError, match="cannot run"):
+        gc.run_minimize(str(tmp_path / "nosuch"), force_field(tmp_path), sdf)
+    # A program that writes something else
+    other = str(tmp_path / "other")
+    with open(other, "w") as outf:
+        outf.write("#!/bin/sh\necho '{ \"simulate\": 1 }' > minimize.json\n")
+    os.chmod(other, 0o755)
+    with pytest.raises(ValueError, match="cannot interpret"):
+        gc.run_minimize(other, force_field(tmp_path), sdf)
+
+def test_find_alexandria(tmp_path, monkeypatch):
+    stub = stub_alexandria(tmp_path)
+    assert gc.find_alexandria(stub) == stub
+    assert gc.find_alexandria(str(tmp_path / "nosuch")) is None
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert gc.find_alexandria(None) is None
+    # The one in the PATH, in double precision if that is all there is
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert gc.find_alexandria(None) == stub
+    os.rename(stub, stub + "_d")
+    assert gc.find_alexandria(None) == stub + "_d"
+    # A relative name gets its directory: the program runs elsewhere
+    monkeypatch.chdir(tmp_path)
+    assert gc.find_alexandria("./alexandria_d") == stub + "_d"
+
+def test_add_minimized(tmp_path, capsys):
+    alexandria   = stub_alexandria(tmp_path)
+    names        = [ "water", "no-such-compound", "ethanol-trans", "alanine", "diiodomethane" ]
+    outdir, text = conformation_files(tmp_path, [ "water", "ethanol-trans", "alanine" ])
+    ff           = force_field(tmp_path, scale=1.02, energy=-7.125, checksum="c0ffee")
+
+    def run(forcefield, **flags):
+        capsys.readouterr()
+        failed = gc.add_minimized(names, Names(), compounds, outdir, alexandria, forcefield, **flags)
+        return failed, capsys.readouterr().out
+
+    failed, out = run(ff)
+    assert failed == 2
+    for name in [ "water", "ethanol-trans", "alanine" ]:
+        filename = gc.conformation_file(outdir, name)
+        assert ( "%s: minimized structure added to %s as %s_0003. It is" % ( name, filename, name ) ) in out
+        assert "largest deviations: bond 2.0%, angle 0.0%." in out
+        content  = open(filename).read()
+        assert content.startswith(text[name]) and gc.count_conformations(filename) == 4
+        confs    = read_conformations(filename)
+        last     = confs[-1]
+        assert last.GetProp("_Name") == "%s_0003" % name
+        # The atoms without the shells, in the order of the input, with
+        # all distances 2% longer
+        mol      = structure(name)
+        assert [ a.GetSymbol() for a in last.GetAtoms() ] == [ a.GetSymbol() for a in mol.GetAtoms() ]
+        x0       = mol.GetConformer().GetPositions()
+        assert gc.superposed_rmsd(1.02*x0, last.GetConformer().GetPositions()) < 2e-4
+        assert last.GetPropsAsDict() == { "program": "alexandria minimize", "forcefield": "ff.xml",
+                                          "checksum": "c0ffee", "energy": -7.125, "energy_unit": "kJ/mol" }
+    assert "no-such-compound: no file %s with conformations" % gc.conformation_file(outdir, "no-such-compound") in out
+    assert "diiodomethane: no file" in out
+    assert "Added the minimized structure of 3 compounds to the files in %s." % outdir in out
+    assert "No minimized structure for 2 compounds: no-such-compound diiodomethane" in out
+    assert sorted(os.listdir(outdir)) == [ "alanine.sdf", "ethanol-trans.sdf", "water.sdf" ]
+    grown = { name: open(gc.conformation_file(outdir, name)).read() for name in text }
+
+    # Once more: nothing is added, with one program at a time as well
+    failed, out = run(ff, ncores=1)
+    assert failed == 2
+    assert "water: the minimized structure is structure water_0003 in %s already, not added." % gc.conformation_file(outdir, "water") in out
+    assert "Added the minimized structure of 0 compounds" in out and "3 compounds had it already." in out
+    assert { name: open(gc.conformation_file(outdir, name)).read() for name in text } == grown
+
+    # Another force field gives another structure, the next one
+    failed, out = run(force_field(tmp_path, "ff2.xml", scale=0.97))
+    assert "alanine: minimized structure added to %s as alanine_0004." % gc.conformation_file(outdir, "alanine") in out
+    assert "bond 3.0%" in out
+    for name in text:
+        filename = gc.conformation_file(outdir, name)
+        assert open(filename).read().startswith(grown[name]) and gc.count_conformations(filename) == 5
+    grown = { name: open(gc.conformation_file(outdir, name)).read() for name in text }
+
+    # A file for a compound that is not known, and one that has no
+    # structure that can be used
+    with open(gc.conformation_file(outdir, "no-such-compound"), "w") as outf:
+        outf.write(text["water"])
+    failed, out = run(ff)
+    assert failed == 2 and "no-such-compound: not found in alexandria.json" in out
+    os.remove(gc.conformation_file(outdir, "no-such-compound"))
+
+    # Minimizations that fail or do not converge, and output for other
+    # atoms or another structure, leave the files alone
+    for settings, message in [ ( { "error": "BONDS c3:h" }, "water: alexandria minimize failed. Error - Missing parameter in force field: BONDS c3:h" ),
+                               ( { "converged": False, "scale": 1.1 }, "water: the minimization did not converge (Too many iterations)" ),
+                               ( { "reverse": True, "scale": 1.1 }, "water: alexandria minimize has other atoms than the input structure, or in another order" ),
+                               ( { "shift": 0.3, "scale": 1.1 }, None ),
+                               ( { "unit": "Angstrom", "scale": 1.1 }, "water: alexandria minimize gives coordinates in Angstrom" ) ]:
+        failed, out = run(force_field(tmp_path, "bad.xml", **settings))
+        if message is None:
+            # The center is not the same as that of ACT, which is fine
+            assert failed == 2 and "Added the minimized structure of 3 compounds" in out
+            for name in text:
+                filename = gc.conformation_file(outdir, name)
+                assert gc.count_conformations(filename) == 6
+                with open(filename, "w") as outf:
+                    outf.write(grown[name])
+            continue
+        assert failed == 5 and message in out
+        assert "Added the minimized structure of 0 compounds" in out
+        assert "No minimized structure for 5 compounds: water no-such-compound ethanol-trans alanine diiodomethane" in out
+        assert { name: open(gc.conformation_file(outdir, name)).read() for name in text } == grown
+
+    # The mirror image of alanine is another isomer, that of the others
+    # is the same compound
+    mirror      = force_field(tmp_path, "mirror.xml", scale=1.05, mirror=True)
+    failed, out = run(mirror)
+    assert failed == 3
+    assert "alanine: the minimized structure is another isomer" in out and "use -isomers" in out
+    assert "No minimized structure for 3 compounds: no-such-compound alanine diiodomethane" in out
+    assert open(gc.conformation_file(outdir, "alanine")).read() == grown["alanine"]
+    assert gc.count_conformations(gc.conformation_file(outdir, "water")) == 6
+    failed, out = run(mirror, isomers=True)
+    assert failed == 2
+    assert "alanine: minimized structure added to %s as alanine_0005." % gc.conformation_file(outdir, "alanine") in out
+    assert "It is another isomer" in out and out.count("It is another isomer") == 1
+    last = read_conformations(gc.conformation_file(outdir, "alanine"))[-1]
+    assert "isomer" in last.GetPropsAsDict()
+    want = Chem.FindMolChiralCenters(structure("alanine"), useLegacyImplementation=False)
+    Chem.AssignStereochemistryFrom3D(last)
+    assert Chem.FindMolChiralCenters(last, useLegacyImplementation=False) != want
+    assert "water: the minimized structure is structure water_0005" in out
+
+def test_command_line_minimized(tmp_path):
+    pytest.importorskip("mol_csv_api")
+    cwd        = str(tmp_path)
+    alexandria = stub_alexandria(tmp_path)
+    record     = os.path.join(cwd, "record.txt")
+    ff         = force_field(tmp_path, scale=1.02, record=record)
+    with open(os.path.join(cwd, "sel.dat"), "w") as outf:
+        outf.write("water\nno-such-compound\n")
+    select = [ "-monomers", "sel.dat", "-compounds", compounds ]
+    # No conformations yet
+    run = run_script(select + [ "-ff", "ff.xml", "-alexandria", alexandria ], cwd)
+    assert run.returncode == 1 and not "Traceback" in run.stderr
+    assert "water: no file %s with conformations" % os.path.join("conf", "monomer", "water.sdf") in run.stdout
+    assert not os.path.exists(os.path.join(cwd, "conf")) and not os.path.exists(record)
+    run = run_script(select + [ "-nconf", "4", "-ntry", "20" ], cwd)
+    assert "water: 4 conformations" in run.stdout
+    filename = os.path.join(cwd, "conf", "monomer", "water.sdf")
+    first    = open(filename).read()
+    # The program by a relative name, and charges
+    run = run_script(select + [ "-ff", "ff.xml", "-alexandria", "./alexandria", "-charges", "ff.xml" ], cwd)
+    assert not "Traceback" in run.stderr
+    assert run.returncode == 1
+    assert "Minimizing with the force field ff.xml by %s" % alexandria in run.stdout
+    assert "water: minimized structure added to %s as water_0004." % os.path.join("conf", "monomer", "water.sdf") in run.stdout
+    assert "no-such-compound: no file" in run.stdout
+    assert "No minimized structure for 1 compound: no-such-compound" in run.stdout
+    assert open(filename).read().startswith(first)
+    assert [ m.GetProp("_Name") for m in read_conformations(filename) ] == [ "water_%04d" % i for i in range(5) ]
+    assert os.listdir(os.path.join(cwd, "conf", "monomer")) == [ "water.sdf" ]
+    calls = open(record).read().splitlines()
+    assert len(calls) == 1
+    assert "-ff %s" % ff in calls[0] and "-charges %s" % ff in calls[0]
+    assert "-f %s" % os.path.join(compounds, "water.sdf") in calls[0]
+    # The program in the PATH, another directory, all compounds done
+    with open(os.path.join(cwd, "one.dat"), "w") as outf:
+        outf.write("water|Train\n")
+    os.rename(os.path.join(cwd, "conf"), os.path.join(cwd, "mine"))
+    env = dict(os.environ)
+    env["PATH"] = cwd + os.pathsep + env["PATH"]
+    run = subprocess.run([ sys.executable, script, "-monomers", "one.dat", "-compounds", compounds,
+                           "-ff", "ff.xml", "-o", os.path.join("mine", "monomer") ],
+                         cwd=cwd, env=env, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert "water: the minimized structure is structure water_0004 in %s already" % os.path.join("mine", "monomer", "water.sdf") in run.stdout
+    assert len(open(record).read().splitlines()) == 2
+    # What run_calcs.py reads: one more conformation
+    rc = pytest.importorskip("run_calcs")
+    structures = rc.read_sdf_structures(os.path.join(cwd, "mine", "monomer", "water.sdf"))
+    assert [ s[0] for s in structures ] == [ "water_%04d" % i for i in range(5) ]
+    assert structures[-1][1] == structures[0][1] and sorted(structures[-1][1]) == [ "H", "H", "O" ]
+
+def test_command_line_minimized_errors(tmp_path):
+    pytest.importorskip("mol_csv_api")
+    cwd        = str(tmp_path)
+    alexandria = stub_alexandria(tmp_path)
+    force_field(tmp_path)
+    open(os.path.join(cwd, "sel.dat"), "w").write("water\n")
+    select = [ "-monomers", "sel.dat", "-compounds", compounds ]
+    for args, message in [ ( [ "-ff", "nosuch.xml", "-alexandria", alexandria ], "No force field file nosuch.xml" ),
+                           ( [ "-ff", "ff.xml", "-alexandria", alexandria, "-charges", "nosuch.xml" ], "No charges file nosuch.xml" ),
+                           ( [ "-ff", "ff.xml", "-alexandria", "nosuchprogram" ], "Cannot find the program nosuchprogram of ACT" ),
+                           ( [ "-ff", "ff.xml", "-alexandria", alexandria, "-force" ], "-force cannot be used with -ff" ),
+                           ( [ "-charges", "ff.xml" ], "-charges is for use with -ff" ),
+                           ( [ "-isomers" ], "-isomers is for use with -ff" ),
+                           ( [ "-alexandria", alexandria ], "-alexandria is for use with -ff" ) ]:
+        run = run_script(select + args, cwd)
+        assert run.returncode != 0 and not "Traceback" in run.stderr
+        assert message in run.stderr
+    assert not os.path.exists(os.path.join(cwd, "conf"))
