@@ -38,9 +38,9 @@ if __name__ == "__main__":
     nxyz = 0
     with open("clean.sh", "w") as outf:
 #        os.chdir("sapt2+(ccd)dmp2-aug-cc-pvtz/dimer-scans")
-        os.chdir("sapt2+-aug-cc-pvdz/dimer-scans")
+#        os.chdir("sapt2+-aug-cc-pvdz/dimer-scans")
 #        os.chdir("MP2-aug-cc-pvtz/monomer-sp")
-        #os.chdir("MP2-aug-cc-pvtz/monomer-opt")
+        os.chdir("MP2-aug-cc-pvtz/monomer-opt")
         for mydir in glob.glob("*"):
             if not os.path.isdir(mydir):
                 continue
