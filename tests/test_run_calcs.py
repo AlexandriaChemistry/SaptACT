@@ -2,7 +2,7 @@
 '''Tests of the series of monomer calculations of run_calcs.py, which
 are written with -dryrun: there is no Psi4 here.'''
 
-import os, shutil, subprocess, sys
+import ast, os, shutil, subprocess, sys
 import pytest
 
 here    = os.path.dirname(os.path.abspath(__file__))
@@ -122,6 +122,22 @@ def test_series_script(root, tmp_path):
                          cwd=tmp_path, env=env, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
     assert "0 calculations finished, 1 did not finish, 2 had finished before" in run.stdout
+
+def test_scf_damping(root):
+    # The damping of the SCF stops at a density error of 0.01. With the
+    # default of Psi4 it stays on and the SCF of some compounds does not
+    # converge.
+    run_calcs(root)
+    mydir = root / lot / "monomer-sp" / monomer
+    with open(mydir / "0000" / "0000.py", "r") as inf:
+        lines = [ line for line in inf.read().splitlines() if line.startswith("psi4.set_options(") ]
+    assert len(lines) == 1
+    # The options are a dictionary that Python can read
+    options = ast.literal_eval(lines[0][len("psi4.set_options("):-1])
+    assert options["damping_percentage"] == 20
+    assert options["damping_convergence"] == pytest.approx(0.01)
+    assert options["maxiter"] == 200
+    assert options["reference"] == "rhf"
 
 def test_no_conformations(root):
     # A compound without a file with conformations is reported

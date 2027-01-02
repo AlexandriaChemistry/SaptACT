@@ -882,6 +882,11 @@ print("Memory for Psi4 %.1f GB" % ( psi4_mem/1.0e9 ), flush=True)
             self.write_calculate_polarizabilities(outf)
         outf.write("psi4.core.set_num_threads(%d)\n" % self.ncores)
         p4iopt = { "cachelevel": 1, "print": 1, 'damping_percentage': 20, "maxiter": 200 }
+        # Psi4 keeps the damping on until the density error is below
+        # damping_convergence, by default 1e-18, that is for the whole SCF.
+        # The SCF can then stall at a density error near 1e-5 and fail on
+        # maxiter. Damp the first iterations only.
+        p4fopt = { "damping_convergence": 1.0e-2 }
         p4sopt = { "guess": "read" }
         reference = 'rhf'
         if mult > 1:
@@ -914,6 +919,10 @@ print("Memory for Psi4 %.1f GB" % ( psi4_mem/1.0e9 ), flush=True)
             if comma:
                 outf.write(", ")
             outf.write("'%s': %d" % ( pp, p4iopt[pp] ))
+        for pp in p4fopt:
+            if comma:
+                outf.write(", ")
+            outf.write("'%s': %g" % ( pp, p4fopt[pp] ))
         outf.write("})\n")
 
         outf.write("psi4.set_memory(int(psi4_mem))\n")
